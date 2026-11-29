@@ -226,7 +226,8 @@ function App() {
           </Inline>
           {s.holdHours < 24 ? <Lozenge appearance="new">Demo mode</Lozenge> : null}
           <Progress s={s} />
-          <Text>You are: <Strong>{s.roles.length ? s.roles.map((r) => ({ buyer: 'the buyer', receiver: 'the receiver', rep: 'the supplier’s rep', supplier: 'the supplier' })[r]).join(' and ') : 'viewing only'}</Strong></Text>
+          <Text>You are: <Strong>{[...s.roles.map((r) => ({ buyer: 'the buyer', receiver: 'the receiver', rep: 'the supplier’s rep', supplier: 'the supplier' })[r]), ...(s.isApprover ? ['a finance approver'] : [])].join(' and ') || 'viewing only'}</Strong></Text>
+          {s.isApprover && !s.supplierCheck?.verified && !['buyer', 'supplier', 'rep'].some((r) => s.roles.includes(r)) ? <SectionMessage appearance="information"><Text>Finance: this supplier is not verified yet. Check it against your vendor file in step 3 below.</Text></SectionMessage> : null}
           <Inline space="space.200"><Text>Supplier</Text><User accountId={s.people.supplier} /><Text>Receiver</Text><User accountId={s.people.receiver} /><Text>Rep</Text><User accountId={s.people.rep} /></Inline>
           {s.roles.includes('buyer') && !s.counts.receiver && !s.counts.rep && !s.invoice ? <Button appearance="subtle" onClick={() => run('cancel')}>Cancel this order</Button> : null}
           <Counts s={s} run={run} />
