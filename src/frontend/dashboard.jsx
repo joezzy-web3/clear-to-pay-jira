@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import ForgeReconciler, {
-  Box, Stack, Inline, Heading, Text, Strong, Button, Lozenge, SectionMessage, Spinner, Link, DonutChart, DynamicTable, xcss,
+  Box, Stack, Inline, Heading, Text, Strong, Button, Lozenge, SectionMessage, Spinner, Link, HorizontalBarChart, DynamicTable, xcss,
 } from '@forge/react';
 import { invoke } from '@forge/bridge';
 
@@ -78,8 +78,9 @@ function Dashboard() {
       {d.reasons.length ? (
         <Stack space="space.100">
           <Heading as="h3">Why money is held</Heading>
-          <Box xcss={xcss({ maxWidth: '560px' })}>
-            <DonutChart data={d.reasons} colorAccessor="label" valueAccessor="n" labelAccessor="label" height={260} />
+          <Text>How many held orders are waiting on each check.</Text>
+          <Box xcss={xcss({ maxWidth: '760px' })}>
+            <HorizontalBarChart data={d.reasons} xAccessor="n" yAccessor="label" height={Math.max(160, 56 * d.reasons.length)} />
           </Box>
         </Stack>
       ) : null}
