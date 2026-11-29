@@ -95,3 +95,24 @@ export const requestPayment = text(async (payload, ctx) => {
     })()
     : `VERDICT: HELD\n${key} cannot be paid yet. ${explain(d.reasons).join(' ')} The decision and your note are recorded on the issue. A note or someone’s say-so is not an approval: only the checks above can clear it.`;
 });
+
+// ---------- workflow validator ----------
+// Added by a Jira admin to a transition (usually "to Done"). Jira itself then refuses to close a
+// purchase order that Clear to Pay has not cleared, wherever the move comes from: the board, the
+// issue view, automation or the API. Work items without a Clear to Pay order are not affected.
+export const validate = async (event) => {
+  const key = event?.issue?.key;
+  try {
+    const po = key ? await svc.load(key) : null;
+    if (!po) return { result: true };
+    if (po.paid) return { result: true };
+    const d = decide(svc.effective(po, await svc.getSettings()));
+    return {
+      result: false,
+      errorMessage: `Clear to Pay: ${key} is not cleared to pay yet, so it cannot move here. ${explain(d.reasons).join(' ')}`.slice(0, 1000),
+    };
+  } catch {
+    // If the check itself cannot run, keep the order open rather than wave it through.
+    return { result: false, errorMessage: `Clear to Pay could not check ${key ?? 'this work item'} right now. Try again in a moment.` };
+  }
+};

@@ -7,6 +7,14 @@ modules:
       render: native
       title: Clear to Pay
       icon: https://cdn.jsdelivr.net/gh/joezzy-web3/clear-to-pay-jira@main/assets/icon.svg
+  jira:workflowValidator:
+    - key: clear-to-pay-validator
+      name: 'Clear to Pay: order must be cleared to pay'
+      description: Blocks this transition (for example, to Done) until Clear to Pay has cleared the purchase order on the work item. Work items without a Clear to Pay order are not affected.
+      function: validator
+      projectTypes:
+        - company-managed
+        - team-managed
   jira:adminPage:
     - key: clear-to-pay-admin
       resource: admin
@@ -154,6 +162,8 @@ modules:
       handler: index.handler
     - key: admin-resolver
       handler: index.adminHandler
+    - key: validator
+      handler: index.validate
     - key: get-order-fn
       handler: index.getOrder
     - key: check-invoice-fn
