@@ -176,7 +176,11 @@ function App() {
   const run = async (name, payload) => {
     setBusy(true); setErr(null); setDone(null);
     let r; try { r = await invoke(name, payload); } catch (e) { r = { ok: false, error: `The app could not be reached: ${e?.message ?? e}` }; }
-    if (r.ok) { setSt(r); setDone(DONE[name]?.(r.state) ?? null); } else setErr(r.error);
+    if (r.ok) { setSt(r); setDone(DONE[name]?.(r.state) ?? null); } else {
+      setErr(r.error);
+      // A refused change can still have learned something (a duplicate, say): show the order as it is now.
+      try { const fresh = await invoke('getState'); if (fresh?.ok) setSt(fresh); } catch { /* keep the old view */ }
+    }
     setBusy(false);
   };
   useEffect(() => { run('getState'); }, []);
