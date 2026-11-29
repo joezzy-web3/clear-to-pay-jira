@@ -60,6 +60,8 @@ function Counts({ s, run }) {
 function Invoice({ s, attachments, run, isAdmin }) {
   const [pick, setPick] = useState(null);
   const [amount, setAmount] = useState('');
+  const [invNo, setInvNo] = useState('');
+  const kb = (n) => (n ? `${Math.max(1, Math.round(n / 1024))} KB` : '');
   const [replacing, setReplacing] = useState(false);
   const canEdit = !s.approval && !s.paid && (!s.invoice || replacing);
   return (
@@ -71,12 +73,12 @@ function Invoice({ s, attachments, run, isAdmin }) {
         ) : <Text>No invoice recorded. Attach the supplier’s invoice to this issue, then record it here, or ask the Clear to Pay agent in Rovo.</Text>}
         {s.duplicate?.sameFile ? (
           <SectionMessage appearance="error" title="Duplicate invoice">
-            <Text>This exact file is already approved on {s.duplicate.sameFile}. One invoice can only be paid once. Replace it with the right invoice.</Text>
+            <Text>{s.duplicate.sameKind === 'number' ? `Invoice number ${s.invoice?.number} from this supplier` : 'This exact file'} is already approved on {s.duplicate.sameFile}. One invoice can only be paid once. Replace it with the right invoice.</Text>
             {isAdmin && !s.paid ? <Button onClick={() => run('releaseClaim')}>Release it from {s.duplicate.sameFile} (admin)</Button> : null}
           </SectionMessage>
         ) : s.duplicate?.alsoOn?.length && !s.approval ? (
           <SectionMessage appearance="warning" title="Same invoice on another order">
-            <Text>This exact file is also recorded on {s.duplicate.alsoOn.join(', ')}. Only one order can have it approved. If this order is the mistake, withdraw it here.</Text>
+            <Text>The same file or the same invoice number is also recorded on {s.duplicate.alsoOn.join(', ')}. Only one order can have it approved. If this order is the mistake, withdraw it here.</Text>
           </SectionMessage>
         ) : null}
         {!s.duplicate?.sameFile && s.duplicate?.similar?.length ? (
@@ -89,9 +91,10 @@ function Invoice({ s, attachments, run, isAdmin }) {
         {s.expected ? <Text>The counted delivery is worth <Strong>{s.expected} {s.currency}</Strong>. The invoice must ask for exactly that.</Text> : null}
         {canEdit ? (
           <Inline space="space.100" alignBlock="end">
-            <Box xcss={{ minWidth: '240px' }}><Label labelFor="att">Attachment</Label><Select id="att" placeholder={attachments.length ? 'Pick the invoice file' : 'No files yet'} options={attachments.map((a) => ({ label: a.filename, value: a.id }))} onChange={(o) => setPick(o.value)} /></Box>
+            <Box xcss={{ minWidth: '240px' }}><Label labelFor="att">Attachment</Label><Select id="att" placeholder={attachments.length ? 'Pick the invoice file' : 'No files yet'} options={attachments.map((a) => ({ label: [a.filename, kb(a.size), a.created ? when(a.created) : '', a.by ? `by ${a.by}` : ''].filter(Boolean).join(' · '), value: a.id }))} onChange={(o) => setPick(o.value)} /></Box>
+            <Box><Label labelFor="invno">Invoice number</Label><Textfield id="invno" placeholder="as printed, e.g. INV-0042" onChange={(e) => setInvNo(e.target.value)} /></Box>
             <Box><Label labelFor="amt">Invoice amount</Label><Textfield id="amt" placeholder={s.expected ?? s.orderTotal} onChange={(e) => setAmount(e.target.value)} /></Box>
-            <Button appearance="primary" isDisabled={!pick || !amount} onClick={async () => { await run('recordInvoice', { attachmentId: pick, amount }); setReplacing(false); }}>Record invoice</Button>
+            <Button appearance="primary" isDisabled={!pick || !amount || !invNo.trim()} onClick={async () => { await run('recordInvoice', { attachmentId: pick, amount, invoiceNumber: invNo }); setReplacing(false); }}>Record invoice</Button>
             <Button appearance="subtle" onClick={() => run('getState')}>Refresh files</Button>
           </Inline>
         ) : null}
@@ -196,6 +199,8 @@ function App() {
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState('');
   const [done, setDone] = useState(null);
+  const [trail, setTrail] = useState(null);
+  const [trailCursor, setTrailCursor] = useState(null);
   const run = async (name, payload) => {
     setBusy(true); setErr(null); setDone(null);
     let r; try { r = await invoke(name, payload); } catch (e) { r = { ok: false, error: `The app could not be reached: ${e?.message ?? e}` }; }
@@ -242,7 +247,9 @@ function App() {
           ) : null}
           <Stack space="space.050">
             <Heading as="h4">Audit trail</Heading>
-            {s.log.slice(0, 8).map((l) => <Text key={`${l.at}${l.what}`}>{when(l.at)} · {l.what}</Text>)}
+            {(trail ?? s.log.slice(0, 8)).map((l, i) => <Text key={`${l.at}-${i}`}>{when(l.at)} · {l.what}</Text>)}
+            {trail === null ? <Inline><Button appearance="subtle" onClick={async () => { let r; try { r = await invoke('getLog'); } catch { r = null; } if (r?.ok) { setTrail(r.entries); setTrailCursor(r.nextCursor); } }}>Show the full audit trail</Button></Inline>
+              : trailCursor ? <Inline><Button appearance="subtle" onClick={async () => { let r; try { r = await invoke('getLog', { cursor: trailCursor }); } catch { r = null; } if (r?.ok) { setTrail([...trail, ...r.entries]); setTrailCursor(r.nextCursor); } }}>Show older entries</Button></Inline> : null}
           </Stack>
         </Stack>
       )}

@@ -30,6 +30,7 @@ resolver.define('recordInvoice', wrap(async (req) => { await svc.recordInvoice(i
 resolver.define('approve', wrap(async (req) => { await svc.approveInvoice(issueOf(req), req.context.accountId); return state(issueOf(req), req.context.accountId); }));
 resolver.define('verifySupplier', wrap(async (req) => { await svc.verifySupplier(issueOf(req), req.context.accountId, req.payload?.name); return state(issueOf(req), req.context.accountId); }));
 resolver.define('confirmCallback', wrap(async (req) => { await svc.confirmCallback(issueOf(req), req.context.accountId); return state(issueOf(req), req.context.accountId); }));
+resolver.define('getLog', wrap(async (req) => { await svc.assertCanSee(issueOf(req)); return svc.fullLog(issueOf(req), req.payload?.cursor); }));
 resolver.define('withdrawInvoice', wrap(async (req) => { await svc.withdrawInvoice(issueOf(req), req.context.accountId); return state(issueOf(req), req.context.accountId); }));
 resolver.define('releaseClaim', wrap(async (req) => { await svc.releaseClaim(issueOf(req), req.context.accountId); return state(issueOf(req), req.context.accountId); }));
 resolver.define('confirmSeparate', wrap(async (req) => { await svc.confirmSeparate(issueOf(req), req.context.accountId); return state(issueOf(req), req.context.accountId); }));
@@ -84,7 +85,7 @@ export const checkInvoice = text(async (payload) => {
 export const recordInvoice = text(async (payload, ctx) => {
   const key = svc.checkIssueKey(payload.issueKey);
   await svc.assertCanSee(key);
-  const po = await svc.recordInvoice(key, callerOf(payload, ctx), { filename: payload.filename, amount: payload.amount });
+  const po = await svc.recordInvoice(key, callerOf(payload, ctx), { filename: payload.filename, attachmentId: payload.attachmentId, amount: payload.amount, invoiceNumber: payload.invoiceNumber });
   return `VERDICT: RECORDED\nRecorded ${quoteData(po.invoice.file)} for ${fromMinor(po.invoice.amountMinor)} ${po.currency} on ${key} (fingerprint ${po.invoice.sha256.slice(0, 12)}…). Next, the supplier approves this exact invoice from the Clear to Pay panel.`;
 });
 

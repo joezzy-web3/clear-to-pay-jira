@@ -30,7 +30,9 @@ export const REASONS = {
   PAYOUT_IN_HOLD: 'The supplier’s payout account changed recently and is still in its safety hold.',
   SUPPLIER_NOT_VERIFIED: 'Finance has not verified this supplier yet. A finance approver who is not the buyer, the supplier or its rep must check the supplier once.',
   CALLBACK_NOT_CONFIRMED: 'The supplier’s bank details are new or changed, and nobody has confirmed them by calling the supplier on a number already on file.',
-  DUPLICATE_INVOICE: 'This exact invoice file is already on another order. One invoice can only be paid once.',
+  DUPLICATE_INVOICE: 'This invoice (the same file, or the same invoice number from this supplier) is already on another order. One invoice can only be paid once.',
+  INVOICE_FILE_MISSING: 'The invoice file recorded for this order has been deleted from the issue. Attach and record the invoice again.',
+  INVOICE_FILE_UNCHECKED: 'Jira did not confirm that the recorded invoice file is still on the issue. Try again in a moment.',
   SIMILAR_PAID: 'This supplier was paid the same amount on another order in the last 30 days. The buyer must confirm this is a separate invoice.',
 };
 
@@ -82,6 +84,8 @@ export function decide(po, now = Date.now()) {
   else if (!po.invoice || a.sha256 !== po.invoice.sha256 || a.amountMinor !== po.invoice.amountMinor) reasons.push('APPROVAL_FOR_OTHER_INVOICE');
   const dup = po.duplicate;
   if (dup?.sameFile) reasons.push('DUPLICATE_INVOICE');
+  if (po.invoice && po.invoiceFile === 'missing') reasons.push('INVOICE_FILE_MISSING');
+  if (po.invoice && po.invoiceFile === 'unchecked') reasons.push('INVOICE_FILE_UNCHECKED');
   if (dup?.similar?.length && !(po.invoice && dup.confirmed?.sha256 === po.invoice.sha256)) reasons.push('SIMILAR_PAID');
   // The supplier must be verified by finance (someone other than the buyer, the supplier or its rep).
   // An order checked without supplier information is held: it fails closed.
@@ -158,6 +162,6 @@ export const SHORT = {
   NOTHING_DELIVERED: 'nothing delivered', NO_INVOICE: 'invoice', AMOUNT_MISMATCH: 'invoice amount does not match',
   NO_SUPPLIER_APPROVAL: 'supplier approval', APPROVAL_FOR_OTHER_INVOICE: 'approval is for another invoice',
   NO_PAYOUT: 'payout account', SUPPLIER_NOT_VERIFIED: 'supplier verified by finance', CALLBACK_NOT_CONFIRMED: 'callback on new bank details', PAYOUT_IN_HOLD: 'payout account still in its safety hold',
-  DUPLICATE_INVOICE: 'duplicate invoice', SIMILAR_PAID: 'buyer must confirm it is not a repeat payment',
+  DUPLICATE_INVOICE: 'duplicate invoice', INVOICE_FILE_MISSING: 'invoice file deleted', INVOICE_FILE_UNCHECKED: 'invoice file check', SIMILAR_PAID: 'buyer must confirm it is not a repeat payment',
 };
 export const shortReasons = (reasons) => reasons.map((r) => SHORT[r] ?? r.toLowerCase().replace(/_/g, ' ')).join(', ');

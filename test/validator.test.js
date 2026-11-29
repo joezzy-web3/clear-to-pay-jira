@@ -33,7 +33,7 @@ test('F1: a paid order moves', async () => {
   await svc.submitCount(K, 'R', 20);
   await svc.submitCount(K, 'P', 20);
   f.files.set(K, [{ id: '10', filename: 'inv.pdf', bytes: 'invoice' }]);
-  await svc.recordInvoice(K, 'B', { attachmentId: '10', amount: '200.00' });
+  await svc.recordInvoice(K, 'B', { attachmentId: '10', amount: '200.00', invoiceNumber: `INV-${'10'}` });
   await svc.approveInvoice(K, 'S');
   await passSupplierChecks(f, svc, K);
   assert.equal((await svc.requestPayment(K, 'B')).verdict, 'CLEARED');

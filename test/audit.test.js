@@ -25,7 +25,7 @@ async function ready(key, { id = '10', bytes = 'invoice 200.00', o = order } = {
   await svc.submitCount(key, 'R', 20);
   await svc.submitCount(key, 'P', 20);
   f.files.set(key, [{ id, filename: `inv-${id}.pdf`, bytes }]);
-  await svc.recordInvoice(key, 'B', { attachmentId: id, amount: '200.00' });
+  await svc.recordInvoice(key, 'B', { attachmentId: id, amount: '200.00', invoiceNumber: `INV-${id}` });
   await svc.approveInvoice(key, 'S');
   await passSupplierChecks(f, svc, key);
 }
@@ -48,7 +48,7 @@ test('A3-2: a change only removes its own lock, not one taken after its own expi
     if (/attachment\/content/.test(url)) f.store.set(`lock:${K}`, 'held-by-another-call'); // our lock expired mid-change
     return orig.asApp().requestJira(url, init);
   } });
-  await svc.recordInvoice(K, 'B', { attachmentId: '10', amount: '200.00' });
+  await svc.recordInvoice(K, 'B', { attachmentId: '10', amount: '200.00', invoiceNumber: `INV-${'10'}` });
   assert.equal(f.store.get(`lock:${K}`), 'held-by-another-call');
 });
 
@@ -65,8 +65,8 @@ test('DUP-2 (updated for A6): the same file on two orders: both are warned, and 
   for (const k of ['PO-1', 'PO-2']) await svc.setup(k, 'B', order);
   f.files.set('PO-1', [{ id: '10', filename: 'a.pdf', bytes: 'same invoice' }]);
   f.files.set('PO-2', [{ id: '11', filename: 'b.pdf', bytes: 'same invoice' }]);
-  await svc.recordInvoice('PO-1', 'B', { attachmentId: '10', amount: '200.00' });
-  await svc.recordInvoice('PO-2', 'B', { attachmentId: '11', amount: '200.00' });
+  await svc.recordInvoice('PO-1', 'B', { attachmentId: '10', amount: '200.00', invoiceNumber: `INV-${'10'}` });
+  await svc.recordInvoice('PO-2', 'B', { attachmentId: '11', amount: '200.00', invoiceNumber: `INV-${'11'}` });
   assert.deepEqual((await svc.load('PO-2')).duplicate.alsoOn, ['PO-1']);
   let first = true; // the first claim read comes back late (normal network latency)
   f.kvs.get = async (k) => { const v = await orig.get(k); if (k.startsWith('inv:') && first) { first = false; for (let i = 0; i < 30; i++) await tick(); } return v; };

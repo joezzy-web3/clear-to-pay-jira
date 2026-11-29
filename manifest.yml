@@ -134,6 +134,16 @@ modules:
           description: The name of the invoice attachment on the issue, for example
             INV-0042.pdf.
           required: true
+        attachmentId:
+          title: Attachment ID
+          type: string
+          description: Only if two attachments share the file name; the app asks for it then.
+          required: false
+        invoiceNumber:
+          title: Invoice number
+          type: string
+          description: The supplier's invoice number as printed on the invoice, for example INV-0042.
+          required: true
         amount:
           title: Invoice amount
           type: string

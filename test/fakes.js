@@ -42,6 +42,10 @@ export function makeFakes() {
       for (const list of files.values()) { const f = list.find((x) => x.id === m[1]); if (f) return ok(new TextEncoder().encode(f.bytes).buffer); }
       return { ok: false, status: 404 };
     }
+    if ((m = url.match(/\/rest\/api\/3\/attachment\/(\w+)$/))) {
+      for (const list of files.values()) { const f = list.find((x) => x.id === m[1]); if (f) return ok({ id: f.id, filename: f.filename }); }
+      return { ok: false, status: 404 };
+    }
     if ((m = url.match(/\/rest\/api\/3\/issue\/([A-Z0-9_]+-\d+)\?fields=attachment/))) {
       return ok({ fields: { attachment: (files.get(m[1]) ?? []).map((f) => ({ id: f.id, filename: f.filename, size: f.bytes.length, created: 'now' })) } });
     }

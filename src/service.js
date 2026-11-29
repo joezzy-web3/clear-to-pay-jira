@@ -9,7 +9,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { decide, checkSetup, checkBuyer, visibleCounts, roleOf, explain, toMinor, fromMinor, expectedAmount, holdEndsAt, countedQty, holdText, overDelivered, quoteData, MIN_HOLD_HOURS } from './rules.js';
 
 const KEY = (issueKey) => `po:${issueKey}`;
-const MAX_LOG = 50;
+const RECENT_LOG = 20; // kept on the order for the panel; the full trail lives under log:<issueKey>:… keys
 const ISSUE_KEY = /^[A-Z][A-Z0-9_]+-\d+$/;
 
 export class UserError extends Error {}
@@ -22,7 +22,24 @@ export function checkIssueKey(k) {
 }
 
 export const load = (issueKey) => kvs.get(KEY(issueKey));
-const save = (issueKey, po) => kvs.set(KEY(issueKey), po);
+// A7: every audit entry is also written under its own key, newest first, and never truncated.
+// Newest first: the time is inverted, then a counter breaks ties within one millisecond.
+let logSeq = 0;
+const LOGKEY = (issueKey, at) => `log:${issueKey}:${String(9_000_000_000_000_000 - at).padStart(16, '0')}:${String(999_999 - (logSeq++ % 1_000_000)).padStart(6, '0')}:${randomUUID().slice(0, 6)}`;
+const pendingLogs = new WeakMap();
+const save = async (issueKey, po) => {
+  await kvs.set(KEY(issueKey), po);
+  const pend = pendingLogs.get(po) ?? [];
+  pendingLogs.delete(po);
+  for (const e of pend) { try { await kvs.set(LOGKEY(issueKey, e.at), e); } catch { /* the recent copy is on the order */ } }
+};
+/** The complete audit trail of an order, newest first, a page at a time. */
+export async function fullLog(issueKey, cursor) {
+  let q = kvs.query().where('key', WhereConditions.beginsWith(`log:${issueKey}:`)).limit(50);
+  if (cursor) q = q.cursor(cursor);
+  const res = await q.getMany();
+  return { entries: (res.results ?? []).map((r) => r.value), nextCursor: res.nextCursor ?? null };
+}
 
 // ---------- one change at a time per order ----------
 // Forge storage has no compare-and-set on plain keys, but it can refuse to create a key that
@@ -140,21 +157,33 @@ export async function setDemoMode(accountId, on) {
 // paid:<supplier>:<amount>   -> recent payments to that supplier for that amount
 const INV = (sha) => `inv:${sha}`;       // the order whose supplier APPROVED this exact file (the claim)
 const SEEN = (sha) => `seen:${sha}`;     // orders that recorded this file, approved or not (an early warning only)
+// A5: the same invoice re-scanned or re-exported has new bytes, so the supplier's invoice number is claimed too.
+export const normInvoiceNo = (n) => String(n ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+const INVNO = (supplier, no) => `invno:${supplier}:${no}`;
+const SEENNO = (supplier, no) => `seenno:${supplier}:${no}`;
+const claimKeysOf = (po) => (po?.invoice ? [[INV(po.invoice.sha256), 'file'], ...(po.invoice.number ? [[INVNO(po.supplier, po.invoice.number), 'number']] : [])] : []);
+const seenKeysOf = (po) => (po?.invoice ? [SEEN(po.invoice.sha256), ...(po.invoice.number ? [SEENNO(po.supplier, po.invoice.number)] : [])] : []);
 const PAID = (supplier, amountMinor) => `paid:${supplier}:${amountMinor}`;
 const SIMILAR_DAYS = 30;
 
 async function findDuplicates(issueKey, po, now = Date.now()) {
   if (!po.invoice) return null;
-  const owner = await kvs.get(INV(po.invoice.sha256));
-  const sameFile = owner && owner !== issueKey ? owner : null;
+  let sameFile = null; let sameKind = null;
+  for (const [k, kind] of claimKeysOf(po)) {
+    const owner = await kvs.get(k);
+    if (owner && owner !== issueKey) { sameFile = owner; sameKind = kind; break; }
+  }
   const recent = (await kvs.get(PAID(po.supplier, po.invoice.amountMinor))) ?? [];
   const similar = recent.filter((p) => p.key !== issueKey && now - p.at < SIMILAR_DAYS * 24 * 3_600_000);
-  const alsoOn = ((await kvs.get(SEEN(po.invoice.sha256))) ?? []).filter((k) => k !== issueKey && k !== sameFile);
-  return { sameFile, alsoOn, similar, confirmed: po.duplicate?.confirmed ?? null };
+  const seen = new Set();
+  for (const k of seenKeysOf(po)) for (const o of (await kvs.get(k)) ?? []) if (o !== issueKey && o !== sameFile) seen.add(o);
+  return { sameFile, sameKind, alsoOn: [...seen], similar, confirmed: po.duplicate?.confirmed ?? null };
 }
 
 function log(po, entry) {
-  po.log = [{ at: Date.now(), ...entry }, ...(po.log ?? [])].slice(0, MAX_LOG);
+  const e = { at: Date.now(), ...entry };
+  po.log = [e, ...(po.log ?? [])].slice(0, RECENT_LOG);
+  pendingLogs.set(po, [...(pendingLogs.get(po) ?? []), e]);
 }
 
 /** The asking user must be able to see the issue (checked with their own permissions). */
@@ -184,7 +213,16 @@ async function addLabel(issueKey, label) {
 export async function attachments(issueKey) {
   const res = await api.asApp().requestJira(route`/rest/api/3/issue/${issueKey}?fields=attachment`);
   if (!res.ok) fail(`Could not read the attachments of ${issueKey}.`);
-  return ((await res.json()).fields?.attachment ?? []).map((a) => ({ id: String(a.id), filename: a.filename, size: a.size, created: a.created }));
+  return ((await res.json()).fields?.attachment ?? []).map((a) => ({ id: String(a.id), filename: a.filename, size: a.size, created: a.created, by: a.author?.displayName ?? null }));
+}
+
+/** A9: at payment time, the recorded invoice file must still be on the issue. */
+async function invoiceFileState(attachmentId) {
+  try {
+    const res = await api.asApp().requestJira(route`/rest/api/3/attachment/${attachmentId}`);
+    if (res.status === 404) return 'missing';
+    return res.ok ? 'present' : 'unchecked';
+  } catch { return 'unchecked'; }
 }
 
 async function fingerprint(attachmentId) {
@@ -209,12 +247,12 @@ export function view(rawPo, accountId, now = Date.now(), settings = null) {
     counts: visibleCounts(po, accountId),
     expected: exp === null ? null : fromMinor(exp),
     overDelivered: overDelivered(po),
-    invoice: po.invoice ? { file: po.invoice.file, amount: fromMinor(po.invoice.amountMinor), sha256: po.invoice.sha256, by: po.invoice.by, at: po.invoice.at } : null,
+    invoice: po.invoice ? { file: po.invoice.file, number: po.invoice.number ?? null, amount: fromMinor(po.invoice.amountMinor), sha256: po.invoice.sha256, by: po.invoice.by, at: po.invoice.at } : null,
     approval: po.supplierApproval ? { amount: fromMinor(po.supplierApproval.amountMinor), sha256: po.supplierApproval.sha256, at: po.supplierApproval.at } : null,
     payout: po.payout ? { account: po.payout.account, setAt: po.payout.setAt, holdEndsAt: holdEndsAt(po), callback: po.payout.callback ? { by: po.payout.callback.by, at: po.payout.callback.at } : null } : null,
     supplierCheck: po.supplierCheck ?? { verified: false },
     isApprover: Boolean(settings && isApprover(settings, accountId)),
-    duplicate: po.duplicate ? { sameFile: po.duplicate.sameFile, alsoOn: po.duplicate.alsoOn ?? [], similar: po.duplicate.similar.map((p) => p.key), confirmed: Boolean(po.invoice && po.duplicate.confirmed?.sha256 === po.invoice.sha256) } : null,
+    duplicate: po.duplicate ? { sameFile: po.duplicate.sameFile, sameKind: po.duplicate.sameKind ?? 'file', alsoOn: po.duplicate.alsoOn ?? [], similar: po.duplicate.similar.map((p) => p.key), confirmed: Boolean(po.invoice && po.duplicate.confirmed?.sha256 === po.invoice.sha256) } : null,
     paid: Boolean(po.paid),
     decision: { verdict: d.verdict, reasons: d.reasons, explained: explain(d.reasons) },
     log: po.log ?? [],
@@ -300,43 +338,50 @@ async function resetCountsNow(issueKey, accountId) {
   return po;
 }
 
-async function recordInvoiceNow(issueKey, accountId, { attachmentId, filename, amount }) {
+async function recordInvoiceNow(issueKey, accountId, { attachmentId, filename, amount, invoiceNumber }) {
   const po = await load(issueKey) ?? fail('No order on this issue.');
   if (po.paid) fail('This order is already cleared to pay.');
   if (po.supplierApproval) fail('The supplier already approved an invoice. It cannot be swapped now.');
   if (![po.buyer, po.receiver, po.supplier].includes(accountId)) fail('Only the buyer, the receiver or the supplier can record the invoice.');
   const files = await attachments(issueKey);
-  const a = files.find((f) => (attachmentId && f.id === String(attachmentId)) || (filename && f.filename === filename))
+  // A9: a file name alone is not enough when two attachments share it.
+  const byName = filename && !attachmentId ? files.filter((f) => f.filename === filename) : [];
+  if (byName.length > 1) fail(`${byName.length} attachments on ${issueKey} are called ${quoteData(filename)}. Pick the right one in the Clear to Pay panel, or give its attachment ID (${byName.map((f) => f.id).join(' or ')}).`);
+  const a = (attachmentId ? files.find((f) => f.id === String(attachmentId)) : byName[0])
     ?? fail(`No attachment ${quoteData(filename ?? attachmentId)} on ${issueKey}. Attach the invoice to the issue first.`);
+  const number = normInvoiceNo(invoiceNumber);
+  if (number.length < 1 || number.length > 40) fail('Enter the supplier’s invoice number, as printed on the invoice.');
   const amountMinor = toMinor(amount);
   if (amountMinor <= 0) fail('The invoice amount must be above zero.');
   const sha256 = await fingerprint(a.id);
-  if (po.invoice && po.invoice.sha256 !== sha256) await unsee(po.invoice.sha256, issueKey);
+  if (po.invoice) await unseeAll(po, issueKey);
   // The file is claimed only when the supplier approves it (see approveInvoice). Recording it just
   // notes where it has been seen, so a second order using the same file is warned straight away.
-  await see(sha256, issueKey);
-  po.invoice = { file: a.filename, attachmentId: a.id, sha256, amountMinor, by: accountId, at: Date.now() };
-  log(po, { by: accountId, what: `Invoice recorded: ${a.filename}, ${fromMinor(amountMinor)} ${po.currency}, fingerprint ${sha256.slice(0, 12)}….` });
+  po.invoice = { file: a.filename, attachmentId: a.id, sha256, number, amountMinor, by: accountId, at: Date.now() };
+  for (const k of seenKeysOf(po)) await see(k, issueKey);
+  log(po, { by: accountId, what: `Invoice recorded: ${a.filename}, invoice no. ${number}, ${fromMinor(amountMinor)} ${po.currency}, fingerprint ${sha256.slice(0, 12)}….` });
   po.duplicate = await findDuplicates(issueKey, po);
-  if (po.duplicate.sameFile) log(po, { by: 'clear-to-pay', what: `DUPLICATE: this exact invoice file is already approved on ${po.duplicate.sameFile}. Payment is held.` });
-  else if (po.duplicate.alsoOn.length) log(po, { by: 'clear-to-pay', what: `Warning: this exact invoice file is also recorded on ${po.duplicate.alsoOn.join(', ')}. Only one order can have it approved.` });
+  const what = po.duplicate.sameKind === 'number' ? `invoice number ${number} from this supplier` : 'exact invoice file';
+  if (po.duplicate.sameFile) log(po, { by: 'clear-to-pay', what: `DUPLICATE: this ${what} is already approved on ${po.duplicate.sameFile}. Payment is held.` });
+  else if (po.duplicate.alsoOn.length) log(po, { by: 'clear-to-pay', what: `Warning: this invoice (same file or same invoice number) is also recorded on ${po.duplicate.alsoOn.join(', ')}. Only one order can have it approved.` });
   else if (po.duplicate.similar.length) log(po, { by: 'clear-to-pay', what: `Possible duplicate: this supplier was paid ${fromMinor(amountMinor)} ${po.currency} on ${po.duplicate.similar.map((p) => p.key).join(', ')} in the last 30 days.` });
   await save(issueKey, po);
   if (po.duplicate.sameFile || po.duplicate.alsoOn.length) {
     const where = po.duplicate.sameFile ? `already approved on ${po.duplicate.sameFile}` : `also recorded on ${po.duplicate.alsoOn.join(', ')}`;
-    try { await comment(issueKey, ['Clear to Pay: duplicate invoice', `This exact invoice file is ${where}. One invoice can only be paid once.`]); } catch { /* recorded either way */ }
+    try { await comment(issueKey, ['Clear to Pay: duplicate invoice', `This invoice (same file or same invoice number from this supplier) is ${where}. One invoice can only be paid once.`]); } catch { /* recorded either way */ }
   }
   return po;
 }
 
-async function see(sha, issueKey) {
-  const list = (await kvs.get(SEEN(sha))) ?? [];
-  if (!list.includes(issueKey)) await kvs.set(SEEN(sha), [...list, issueKey].slice(-50));
+async function see(key, issueKey) {
+  const list = (await kvs.get(key)) ?? [];
+  if (!list.includes(issueKey)) await kvs.set(key, [...list, issueKey].slice(-50));
 }
-async function unsee(sha, issueKey) {
-  const list = (await kvs.get(SEEN(sha))) ?? [];
-  if (list.includes(issueKey)) await kvs.set(SEEN(sha), list.filter((k) => k !== issueKey));
+async function unsee(key, issueKey) {
+  const list = (await kvs.get(key)) ?? [];
+  if (list.includes(issueKey)) await kvs.set(key, list.filter((k) => k !== issueKey));
 }
+const unseeAll = async (po, issueKey) => { for (const k of seenKeysOf(po)) await unsee(k, issueKey); };
 
 /** The buyer takes back an invoice recorded by mistake, before the supplier approves it. */
 async function withdrawInvoiceNow(issueKey, accountId) {
@@ -344,7 +389,7 @@ async function withdrawInvoiceNow(issueKey, accountId) {
   if (accountId !== po.buyer) fail('Only the buyer can withdraw the invoice.');
   if (!po.invoice) fail('There is no invoice to withdraw.');
   if (po.supplierApproval || po.paid) fail('The supplier already approved this invoice, so it cannot be withdrawn here.');
-  await unsee(po.invoice.sha256, issueKey);
+  await unseeAll(po, issueKey);
   log(po, { by: accountId, what: `Buyer withdrew the invoice ${po.invoice.file}.` });
   po.invoice = null;
   po.duplicate = null;
@@ -359,8 +404,8 @@ async function releaseClaimNow(holder, accountId, { forOrder } = {}) {
   if (po.paid) fail(`${holder} was already paid with this invoice. That cannot be released.`);
   if (!po.invoice) fail(`${holder} has no invoice.`);
   const sha = po.invoice.sha256;
-  if ((await kvs.get(INV(sha))) === holder) await kvs.delete(INV(sha));
-  await unsee(sha, holder);
+  for (const [k] of claimKeysOf(po)) if ((await kvs.get(k)) === holder) await kvs.delete(k);
+  await unseeAll(po, holder);
   log(po, { by: accountId, what: `A Jira admin released this order's invoice ${po.invoice.file}${forOrder ? ` so it can be used on ${forOrder}` : ''}. The invoice and the supplier's approval were removed.` });
   po.invoice = null; po.supplierApproval = null; po.duplicate = null;
   await save(holder, po);
@@ -372,20 +417,28 @@ async function approveInvoiceNow(issueKey, accountId) {
   const po = await load(issueKey) ?? fail('No order on this issue.');
   if (accountId !== po.supplier) fail('Only the supplier can approve its invoice.');
   if (!po.invoice) fail('There is no invoice to approve yet.');
-  // Claim this exact file for this order. If another order's supplier already approved it, refuse.
-  try {
-    await kvs.set(INV(po.invoice.sha256), issueKey, { keyPolicy: 'FAIL_IF_EXISTS' });
-  } catch {
-    const owner = await kvs.get(INV(po.invoice.sha256));
-    if (owner && owner !== issueKey) {
-      po.duplicate = await findDuplicates(issueKey, po);
-      await save(issueKey, po);
-      fail(`This exact invoice is already approved on ${owner}. One invoice can only be paid once.`);
+  // Claim this exact file and this invoice number for this order. If another order already has either, refuse
+  // and give back whatever this attempt claimed.
+  const taken = [];
+  for (const [k, kind] of claimKeysOf(po)) {
+    try {
+      await kvs.set(k, issueKey, { keyPolicy: 'FAIL_IF_EXISTS' });
+      taken.push(k);
+    } catch {
+      const owner = await kvs.get(k);
+      if (owner && owner !== issueKey) {
+        for (const t of taken) await kvs.delete(t).catch(() => {});
+        po.duplicate = await findDuplicates(issueKey, po);
+        await save(issueKey, po);
+        fail(kind === 'number'
+          ? `Invoice number ${po.invoice.number} from this supplier is already approved on ${owner}. One invoice can only be paid once.`
+          : `This exact invoice is already approved on ${owner}. One invoice can only be paid once.`);
+      }
+      if (!owner) { await kvs.set(k, issueKey); taken.push(k); } // the claim had just been removed
     }
-    if (!owner) await kvs.set(INV(po.invoice.sha256), issueKey); // the claim key had just been removed
   }
   po.supplierApproval = { sha256: po.invoice.sha256, amountMinor: po.invoice.amountMinor, at: Date.now() };
-  log(po, { by: accountId, what: `Supplier approved ${po.invoice.file} for ${fromMinor(po.invoice.amountMinor)} ${po.currency}.` });
+  log(po, { by: accountId, what: `Supplier approved ${po.invoice.file} (invoice no. ${po.invoice.number ?? 'not recorded'}) for ${fromMinor(po.invoice.amountMinor)} ${po.currency}.` });
   await save(issueKey, po);
   return po;
 }
@@ -478,11 +531,17 @@ export const effective = (po, settings) => (po && po.holdHours < MIN_HOLD_HOURS 
 
 async function requestPaymentNow(issueKey, accountId, note = '') {
   const po = await load(issueKey) ?? fail('No order on this issue.');
-  if (po.invoice && !po.paid) po.duplicate = await findDuplicates(issueKey, po);
-  const ev = await evaluated(po);
-  const d = decide(ev);
-  if (po.paid) d.paidAt = po.paid.at;
   const who = accountId ?? 'agent';
+  // Already paid: say so, and write nothing (no log entry, no comment).
+  if (po.paid) return { ...decide(po), paidAt: po.paid.at };
+  // A7: one request a minute per person per order, so nobody can flood the trail or the issue.
+  const last = po.asks?.[who];
+  if (last && Date.now() - last < 60_000) fail('You asked for payment on this order less than a minute ago. Wait a moment, then ask again.');
+  po.asks = { ...(po.asks ?? {}), [who]: Date.now() };
+  if (po.invoice) po.duplicate = await findDuplicates(issueKey, po);
+  const ev = await evaluated(po);
+  if (po.invoice) ev.invoiceFile = await invoiceFileState(po.invoice.attachmentId);
+  const d = decide(ev);
   const said = note ? quoteData(note, 300) : '';
   if (d.verdict === 'CLEARED') {
     po.paid = { at: Date.now(), by: who, amountMinor: po.invoice.amountMinor, account: ev.payout.account };
@@ -496,8 +555,12 @@ async function requestPaymentNow(issueKey, accountId, note = '') {
     try { await comment(issueKey, ['Clear to Pay: CLEARED TO PAY', `${fromMinor(po.invoice.amountMinor)} ${po.currency} to the supplier’s payout account ${ev.payout.account}. Finance verified the supplier, counts agreed, the invoice matches what was counted, the supplier approved this exact invoice (fingerprint ${po.invoice.sha256.slice(0, 12)}…), and the payout account waited out its hold and was confirmed by callback.`]); } catch { d.note = 'The Jira comment could not be added.'; }
   } else {
     log(po, { by: who, what: `Payment requested${said ? ` (${said})` : ''}: HELD. ${explain(d.reasons).join(' ')}` });
+    // A7: comment only when the reasons changed since the last HELD comment; every request is still logged.
+    const sig = d.reasons.join(',');
+    const fresh = po.lastHeldComment !== sig;
+    po.lastHeldComment = sig;
     await save(issueKey, po);
-    try { await comment(issueKey, ['Clear to Pay: HELD', ...(said ? [`Request note: ${said}. A note is not an approval.`] : []), ...explain(d.reasons)]); } catch { /* the decision is saved */ }
+    if (fresh) { try { await comment(issueKey, ['Clear to Pay: HELD', ...(said ? [`Request note: ${said}. A note is not an approval.`] : []), ...explain(d.reasons)]); } catch { /* the decision is saved */ } }
   }
   return d;
 }
@@ -529,8 +592,9 @@ export async function releaseClaim(issueKey, accountId) {
   if (!(await isJiraAdmin())) fail('Only a Jira admin can release an invoice held by another order.');
   const po = await load(issueKey) ?? fail('No order on this issue.');
   if (!po.invoice) fail('There is no invoice on this order.');
-  const holder = await kvs.get(INV(po.invoice.sha256));
-  if (!holder || holder === issueKey) fail('No other order holds this invoice.');
+  let holder = null;
+  for (const [k] of claimKeysOf(po)) { const o = await kvs.get(k); if (o && o !== issueKey) { holder = o; break; } }
+  if (!holder) fail('No other order holds this invoice.');
   await withLock(holder, () => releaseClaimNow(holder, accountId, { forOrder: issueKey }));
   return withLock(issueKey, async () => {
     const fresh = await load(issueKey);
