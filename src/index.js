@@ -106,7 +106,7 @@ export const requestPayment = text(async (payload, ctx) => {
       const po = await svc.load(key);
       return `VERDICT: CLEARED\n${key} is cleared to pay ${fromMinor(po.invoice.amountMinor)} ${po.currency} to the supplier’s payout account ${po.paid.account}. Every check passed: finance verified the supplier, the receiver and the supplier’s rep both counted ${po.counts.receiver.qty}, the invoice ${quoteData(po.invoice.file)} matches what was counted, the supplier approved that exact invoice (fingerprint ${po.invoice.sha256.slice(0, 12)}…), and the payout account waited out its safety hold and was confirmed by callback. ${d.note ?? 'A comment and the cleared-to-pay label were added to the issue.'}`;
     })()
-    : `VERDICT: HELD\n${key} cannot be paid yet. ${explain(d.reasons).join(' ')} The decision and your note are recorded on the issue. A note or someone’s say-so is not an approval: only the checks above can clear it.`;
+    : `VERDICT: HELD\n${key} cannot be paid yet. ${explain(d.reasons).join(' ')} ${payload.note ? 'The decision and your note are recorded on the issue.' : 'The decision is recorded on the issue.'} A note or someone’s say-so is not an approval: only the checks above can clear it.`;
 });
 
 // ---------- workflow validator ----------
