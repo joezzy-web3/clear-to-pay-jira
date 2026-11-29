@@ -298,7 +298,7 @@ async function setupNow(issueKey, accountId, p) {
   });
   log(po, { by: accountId, what: `Order set up: ${po.qty} × ${po.item} at ${fromMinor(po.unitPriceMinor)} ${po.currency}. Payout hold ${holdText(po.holdHours)}.` });
   await save(issueKey, po);
-  await comment(issueKey, ['Clear to Pay: order set up', `${po.qty} × ${po.item} at ${fromMinor(po.unitPriceMinor)} ${po.currency}. Payment clears only when both gate counts agree, the invoice matches what was counted, the supplier approves that exact invoice, and its payout account has waited out its hold.`]);
+  await comment(issueKey, ['Clear to Pay: order set up', `${po.qty} × ${po.item} at ${fromMinor(po.unitPriceMinor)} ${po.currency}. Payment clears only when finance has verified the supplier, both gate counts agree, the invoice matches what was counted, the supplier approves that exact invoice, and its bank details have waited out their hold and been confirmed by a callback.`]);
   return po;
 }
 

@@ -13,7 +13,7 @@ function Setup({ run, demoMode }) {
   const set = (k) => (v) => setF((o) => ({ ...o, [k]: v }));
   return (
     <Stack space="space.150">
-      <Text>Set up this purchase order. Payment will clear only when the delivery is counted on both sides, the invoice matches what was counted, the supplier approves that exact invoice, and its payout account has waited out its hold.</Text>
+      <Text>Set up this purchase order. Payment clears only when finance has verified the supplier, the delivery is counted on both sides, the invoice matches what was counted, the supplier approves that exact invoice, and its bank details have waited out their hold and been confirmed by a callback.</Text>
       <Label labelFor="item">Item</Label>
       <Textfield id="item" placeholder="Bags of rice, 50 kg" onChange={(e) => set('item')(e.target.value)} />
       <Inline space="space.150">
