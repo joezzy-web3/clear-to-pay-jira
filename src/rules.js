@@ -143,3 +143,13 @@ export const quoteData = (v, max = 80) => {
   const s = String(v ?? '').replace(/[\u0000-\u001f\u007f\u2028\u2029]/g, ' ').replace(/\s+/g, ' ').replace(/"/g, '\u201d').trim();
   return `"${s.length > max ? `${s.slice(0, max - 1)}…` : s}"`;
 };
+
+/** Few-word labels for tight spaces, such as Jira's "could not move" message. */
+export const SHORT = {
+  NO_ORDER: 'no order', ALREADY_PAID: 'already paid', COUNTS_MISSING: 'gate counts', COUNTS_DIFFER: 'counts disagree',
+  NOTHING_DELIVERED: 'nothing delivered', NO_INVOICE: 'invoice', AMOUNT_MISMATCH: 'invoice amount does not match',
+  NO_SUPPLIER_APPROVAL: 'supplier approval', APPROVAL_FOR_OTHER_INVOICE: 'approval is for another invoice',
+  NO_PAYOUT: 'payout account', PAYOUT_IN_HOLD: 'payout account still in its safety hold',
+  DUPLICATE_INVOICE: 'duplicate invoice', SIMILAR_PAID: 'buyer must confirm it is not a repeat payment',
+};
+export const shortReasons = (reasons) => reasons.map((r) => SHORT[r] ?? r.toLowerCase().replace(/_/g, ' ')).join(', ');

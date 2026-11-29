@@ -4,7 +4,7 @@ import * as ResolverPkg from '@forge/resolver';
 // Works whichever way the bundler wraps this CommonJS package.
 const Resolver = typeof ResolverPkg.default === 'function' ? ResolverPkg.default : ResolverPkg.default?.default ?? ResolverPkg;
 import * as svc from './service.js';
-import { decide, explain, fromMinor, expectedAmount, quoteData } from './rules.js';
+import { decide, explain, fromMinor, expectedAmount, quoteData, shortReasons } from './rules.js';
 
 const resolver = new Resolver();
 const issueOf = (req) => { const k = req.context.extension?.issue?.key; if (!k) throw new svc.UserError('Open this from a Jira issue.'); return k; };
@@ -109,7 +109,7 @@ export const validate = async (event) => {
     const d = decide(svc.effective(po, await svc.getSettings()));
     return {
       result: false,
-      errorMessage: `Clear to Pay: ${key} is not cleared to pay yet, so it cannot move here. ${explain(d.reasons).join(' ')}`.slice(0, 1000),
+      errorMessage: `Clear to Pay: ${key} is not cleared to pay yet. Still needed: ${shortReasons(d.reasons)}. Open the Clear to Pay panel for details.`.slice(0, 1000),
     };
   } catch {
     // If the check itself cannot run, keep the order open rather than wave it through.

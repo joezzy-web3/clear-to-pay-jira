@@ -25,7 +25,7 @@ test('F1: an order that is not cleared cannot move, and Jira is told why', async
   const r = await move(K);
   assert.equal(r.result, false);
   assert.match(r.errorMessage, /PO-1 is not cleared to pay yet/);
-  assert.match(r.errorMessage, /gate counts/);
+  assert.match(r.errorMessage, /Still needed: gate counts, invoice, supplier approval, payout account\./);
 });
 
 test('F1: a paid order moves', async () => {
