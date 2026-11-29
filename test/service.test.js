@@ -11,7 +11,7 @@ const svc = await import('../src/service.js');
 const K = 'PO-1';
 const order = { supplier: 'S', receiver: 'R', rep: 'P', item: 'Bags of rice', qty: '20', unitPrice: '10.00', currency: 'USD', holdHours: 24 };
 
-beforeEach(() => { f.store.clear(); f.calls.length = 0; f.files.clear(); });
+beforeEach(() => { f.store.clear(); f.calls.length = 0; f.files.clear(); f.props.clear(); });
 
 async function readyToPay() {
   await svc.setup(K, 'B', order);
@@ -36,7 +36,7 @@ test('A3: two payment requests at the same moment clear exactly once', async () 
   const [a, b] = await Promise.all([svc.requestPayment(K, 'B'), svc.requestPayment(K, 'B')]);
   assert.deepEqual([a.verdict, b.verdict].sort(), ['CLEARED', 'HELD']);
   assert.deepEqual((a.verdict === 'HELD' ? a : b).reasons, ['ALREADY_PAID']);
-  assert.equal(f.calls.filter((c) => c.method === 'PUT').length, 1, 'one label write');
+  assert.equal(f.calls.filter((c) => c.method === 'PUT' && !/\/properties\//.test(c.url)).length, 1, 'one label write');
 });
 
 test('A3: the lock is released after a change, even one that fails', async () => {
@@ -272,4 +272,40 @@ test('A7: asking about an order that is already paid writes nothing', async () =
   assert.ok(d.paidAt);
   assert.equal([...f.store.keys()].filter((k) => k.startsWith(`log:${K}:`)).length, before);
   assert.equal(f.calls.filter((c) => c.method === 'POST').length, 0);
+});
+
+// ---------- F5: searchable property and the Money on hold dashboard ----------
+
+test('F5: every change refreshes the issue’s search property', async () => {
+  await svc.setup(K, 'B', order);
+  assert.equal(f.props.get(K).verdict, 'HELD');
+  assert.equal(f.props.get(K).amount, 200);
+  assert.ok(f.props.get(K).reasons.includes('COUNTS_MISSING'));
+});
+
+test('F5: the dashboard totals held, ready and paid money, counts hold reasons and duplicates', async () => {
+  await readyToPay(); // PO-1 ready
+  await svc.syncProperty(K);
+  assert.equal(f.props.get(K).verdict, 'READY');
+  await svc.setup('PO-2', 'B', { ...order, qty: '5' }); // 50.00 held
+  await svc.setup('PO-3', 'B', order); // 200.00 held
+  await svc.requestPayment(K, 'B'); // PO-1 paid
+  const d = await svc.dashboard();
+  assert.deepEqual(d.counts, { HELD: 2, READY: 0, PAID: 1 });
+  assert.deepEqual(d.totals.USD, { HELD: '250.00', READY: '0.00', PAID: '200.00' });
+  assert.equal(d.reasons.find((r) => r.code === 'COUNTS_MISSING').n, 2);
+  assert.equal(d.orders.find((o) => o.key === 'PO-2').reasonsText.includes('gate counts'), true);
+});
+
+test('F5: cancelling an order removes it from the dashboard', async () => {
+  await svc.setup(K, 'B', order);
+  await svc.cancelOrder(K, 'B');
+  assert.equal(f.props.has(K), false);
+});
+
+test('F5: an admin can rebuild the search entries for older orders', async () => {
+  await svc.setup(K, 'B', order);
+  f.props.clear();
+  assert.equal(await svc.syncAll(), 1);
+  assert.equal(f.props.get(K).verdict, 'HELD');
 });

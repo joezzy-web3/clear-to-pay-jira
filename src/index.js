@@ -46,7 +46,14 @@ admin.define('setApprovers', wrap(async (req) => ({ settings: await svc.setAppro
 admin.define('listSuppliers', wrap(async () => ({ suppliers: await svc.listSuppliers() })));
 admin.define('unverifySupplier', wrap(async (req) => { await svc.unverifySupplier(req.context.accountId, req.payload?.supplier); return { suppliers: await svc.listSuppliers() }; }));
 admin.define('setDemoMode', wrap(async (req) => ({ settings: await svc.setDemoMode(req.context.accountId, req.payload?.on), isAdmin: true })));
+admin.define('rebuildIndex', wrap(async () => ({ synced: await svc.syncAll() })));
 export const adminHandler = admin.getDefinitions();
+
+// ---------- F5: Money on hold dashboard ----------
+const dash = new Resolver();
+dash.define('getDashboard', wrap(async () => ({ ...(await svc.dashboard()), isAdmin: await svc.isJiraAdmin().catch(() => false) })));
+dash.define('rebuildIndex', wrap(async () => ({ synced: await svc.syncAll() })));
+export const dashboardHandler = dash.getDefinitions();
 
 // ---------- Rovo actions / MCP tools ----------
 // Each answers in plain text. They run with the asking user's view of Jira.

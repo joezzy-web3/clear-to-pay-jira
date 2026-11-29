@@ -15,6 +15,30 @@ modules:
       projectTypes:
         - company-managed
         - team-managed
+  jira:globalPage:
+    - key: clear-to-pay-dashboard
+      title: Clear to Pay - money on hold
+      resource: dashboard
+      render: native
+      resolver:
+        function: dashboard-resolver
+  jira:entityProperty:
+    - key: clear-to-pay-search
+      entityType: issue
+      propertyKey: clear-to-pay
+      values:
+        - path: verdict
+          type: string
+          searchAlias: ctpVerdict
+        - path: amount
+          type: number
+          searchAlias: ctpAmount
+        - path: currency
+          type: string
+          searchAlias: ctpCurrency
+        - path: holdEnds
+          type: date
+          searchAlias: ctpHoldEnds
   jira:adminPage:
     - key: clear-to-pay-admin
       resource: admin
@@ -176,6 +200,8 @@ modules:
       handler: index.adminHandler
     - key: validator
       handler: index.validate
+    - key: dashboard-resolver
+      handler: index.dashboardHandler
     - key: get-order-fn
       handler: index.getOrder
     - key: check-invoice-fn
@@ -189,6 +215,8 @@ resources:
     path: src/frontend/index.jsx
   - key: admin
     path: src/frontend/admin.jsx
+  - key: dashboard
+    path: src/frontend/dashboard.jsx
 permissions:
   scopes:
     - read:jira-work

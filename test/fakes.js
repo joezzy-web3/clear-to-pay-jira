@@ -6,6 +6,7 @@ export function makeFakes() {
   const store = new Map();
   const calls = [];
   const files = new Map(); // issueKey -> [{ id, filename, bytes }]
+  const props = new Map(); // issueKey -> clear-to-pay issue property
   // Enough of @forge/kvs queries for prefix listing.
   const WhereConditions = { beginsWith: (v) => ({ condition: 'BEGINS_WITH', values: [v] }) };
   const query = () => {
@@ -49,13 +50,22 @@ export function makeFakes() {
     if ((m = url.match(/\/rest\/api\/3\/issue\/([A-Z0-9_]+-\d+)\?fields=attachment/))) {
       return ok({ fields: { attachment: (files.get(m[1]) ?? []).map((f) => ({ id: f.id, filename: f.filename, size: f.bytes.length, created: 'now' })) } });
     }
+    if ((m = url.match(/\/rest\/api\/3\/issue\/([A-Z0-9_]+-\d+)\/properties\/([\w-]+)$/))) {
+      if ((init.method ?? 'GET') === 'PUT') props.set(m[1], JSON.parse(init.body));
+      if (init.method === 'DELETE') props.delete(m[1]);
+      return ok({});
+    }
+    if (/\/rest\/api\/3\/search\/jql$/.test(url)) {
+      const issues = [...props.entries()].map(([key, value]) => ({ key, fields: { summary: `Order ${key}` }, properties: { 'clear-to-pay': value } }));
+      return ok({ issues });
+    }
     if (/\/rest\/api\/3\/user\?accountId=/.test(url)) return ok({ accountId: 'x', active: true, accountType: 'atlassian' });
     if (/\/rest\/api\/3\/mypermissions/.test(url)) return ok({ permissions: { ADMINISTER: { havePermission: true } } });
     return ok({ fields: { summary: 'An issue' } });
   };
   const api = { asUser: () => ({ requestJira }), asApp: () => ({ requestJira }) };
   const route = (strings, ...vals) => strings.reduce((s, x, i) => s + x + (i < vals.length ? encodeURIComponent(vals[i]) : ''), '');
-  return { store, calls, files, kvs, api, route, WhereConditions };
+  return { store, calls, files, props, kvs, api, route, WhereConditions };
 }
 
 /** Finance verifies supplier S, the supplier sets its account, the buyer confirms the callback, and the hold has passed. */

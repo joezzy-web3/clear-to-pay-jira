@@ -6,7 +6,7 @@ const { route } = forgeApi;
 const api = forgeApi.default?.asUser ? forgeApi.default : forgeApi.default?.default ?? forgeApi;
 import { kvs, WhereConditions } from '@forge/kvs';
 import { createHash, randomUUID } from 'node:crypto';
-import { decide, checkSetup, checkBuyer, visibleCounts, roleOf, explain, toMinor, fromMinor, expectedAmount, holdEndsAt, countedQty, holdText, overDelivered, quoteData, MIN_HOLD_HOURS } from './rules.js';
+import { decide, checkSetup, checkBuyer, visibleCounts, roleOf, explain, toMinor, fromMinor, expectedAmount, holdEndsAt, countedQty, holdText, overDelivered, quoteData, MIN_HOLD_HOURS, shortReasons } from './rules.js';
 
 const KEY = (issueKey) => `po:${issueKey}`;
 const RECENT_LOG = 20; // kept on the order for the panel; the full trail lives under log:<issueKey>:… keys
@@ -468,6 +468,7 @@ async function setPayoutNow(issueKey, accountId, account) {
     for (const k of [issueKey, ...others]) {
       const o = k === issueKey ? po : await load(k).catch(() => null);
       if (o && !o.paid) { try { await comment(k, msg); } catch { /* best effort */ } }
+      if (o && !o.paid && k !== issueKey) { try { await syncProperty(k); } catch { /* best effort */ } }
     }
   }
   return po;
@@ -565,16 +566,105 @@ async function requestPaymentNow(issueKey, accountId, note = '') {
   return d;
 }
 
+// ---------- F5: a searchable summary on each issue ----------
+// After every change the order writes an issue property "clear-to-pay". Jira indexes it (see the
+// jira:entityProperty module), so people can search ctpVerdict = HELD, and the dashboard lists only
+// the orders each viewer may see.
+const PROP = 'clear-to-pay';
+export function propertyOf(po, ev) {
+  const d = decide(ev);
+  const amountMinor = po.invoice?.amountMinor ?? po.qty * po.unitPriceMinor;
+  const hold = ev.payout ? holdEndsAt(ev) : null;
+  return {
+    verdict: po.paid ? 'PAID' : d.verdict === 'CLEARED' ? 'READY' : 'HELD',
+    reasons: po.paid ? [] : d.reasons,
+    amount: amountMinor / 100,
+    amountMinor,
+    currency: po.currency,
+    duplicate: Boolean(po.duplicate?.sameFile),
+    holdEnds: hold ? new Date(hold).toISOString() : null,
+    paidAt: po.paid ? new Date(po.paid.at).toISOString() : null,
+    updated: new Date().toISOString(),
+  };
+}
+export async function syncProperty(issueKey) {
+  const po = await load(issueKey);
+  if (!po) {
+    await api.asApp().requestJira(route`/rest/api/3/issue/${issueKey}/properties/${PROP}`, { method: 'DELETE' });
+    return null;
+  }
+  const value = propertyOf(po, await evaluated(po));
+  await api.asApp().requestJira(route`/rest/api/3/issue/${issueKey}/properties/${PROP}`, {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(value),
+  });
+  return value;
+}
+/** After a change, refresh the search property. Never turns a finished change into an error. */
+async function synced(issueKey, change) {
+  const result = await change;
+  try { await syncProperty(issueKey); } catch { /* the dashboard catches up on the next change */ }
+  return result;
+}
+/** Rebuild every order's search property (for orders made before the dashboard existed). Jira admins only. */
+export async function syncAll() {
+  if (!(await isJiraAdmin())) fail('Only a Jira admin can rebuild the dashboard index.');
+  let cursor; let n = 0;
+  for (let page = 0; page < 40; page++) {
+    let q = kvs.query().where('key', WhereConditions.beginsWith('po:')).limit(50);
+    if (cursor) q = q.cursor(cursor);
+    const res = await q.getMany();
+    for (const { key } of res.results ?? []) { try { await syncProperty(key.slice(3)); n++; } catch { /* next */ } }
+    cursor = res.nextCursor;
+    if (!cursor) break;
+  }
+  return n;
+}
+
+/** The "Money on hold" dashboard: only orders the viewer can see (searched with the viewer's own permissions). */
+export async function dashboard() {
+  const issues = [];
+  let token;
+  for (let page = 0; page < 5; page++) {
+    const res = await api.asUser().requestJira(route`/rest/api/3/search/jql`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jql: 'ctpVerdict in (HELD, READY, PAID) ORDER BY updated DESC', maxResults: 100, fields: ['summary'], properties: [PROP], ...(token ? { nextPageToken: token } : {}) }),
+    });
+    if (!res.ok) return { orders: [], totals: {}, reasons: [], counts: { HELD: 0, READY: 0, PAID: 0 }, duplicates: 0, searchReady: false };
+    const body = await res.json();
+    issues.push(...(body.issues ?? []));
+    token = body.nextPageToken;
+    if (!token) break;
+  }
+  const orders = issues.map((i) => ({ key: i.key, summary: i.fields?.summary ?? '', ...(i.properties?.[PROP] ?? {}) })).filter((o) => o.verdict);
+  const counts = { HELD: 0, READY: 0, PAID: 0 };
+  const totals = {}; // currency -> { HELD, READY, PAID } in minor units
+  const reasons = {};
+  let duplicates = 0;
+  for (const o of orders) {
+    counts[o.verdict] = (counts[o.verdict] ?? 0) + 1;
+    const t = (totals[o.currency] ??= { HELD: 0, READY: 0, PAID: 0 });
+    t[o.verdict] += o.amountMinor ?? 0;
+    if (o.verdict === 'HELD') for (const r of o.reasons ?? []) reasons[r] = (reasons[r] ?? 0) + 1;
+    if (o.duplicate || o.reasons?.includes('DUPLICATE_INVOICE')) duplicates++;
+  }
+  return {
+    orders: orders.map((o) => ({ ...o, amountText: fromMinor(o.amountMinor ?? 0), reasonsText: shortReasons(o.reasons ?? []) })),
+    totals: Object.fromEntries(Object.entries(totals).map(([c, t]) => [c, { HELD: fromMinor(t.HELD), READY: fromMinor(t.READY), PAID: fromMinor(t.PAID) }])),
+    reasons: Object.entries(reasons).map(([code, n]) => ({ code, label: shortReasons([code]), n })).sort((a, b) => b.n - a.n),
+    counts, duplicates, searchReady: true,
+  };
+}
+
 // Every change runs under the order's lock.
-export const setup = (issueKey, ...rest) => withLock(issueKey, () => setupNow(issueKey, ...rest));
-export const cancelOrder = (issueKey, ...rest) => withLock(issueKey, () => cancelOrderNow(issueKey, ...rest));
-export const submitCount = (issueKey, ...rest) => withLock(issueKey, () => submitCountNow(issueKey, ...rest));
-export const resetCounts = (issueKey, ...rest) => withLock(issueKey, () => resetCountsNow(issueKey, ...rest));
-export const recordInvoice = (issueKey, ...rest) => withLock(issueKey, () => recordInvoiceNow(issueKey, ...rest));
-export const approveInvoice = (issueKey, ...rest) => withLock(issueKey, () => approveInvoiceNow(issueKey, ...rest));
-export const setPayout = (issueKey, ...rest) => withLock(issueKey, () => setPayoutNow(issueKey, ...rest));
-export const verifySupplier = (issueKey, ...rest) => withLock(issueKey, () => verifySupplierNow(issueKey, ...rest));
-export const confirmCallback = (issueKey, ...rest) => withLock(issueKey, () => confirmCallbackNow(issueKey, ...rest));
+export const setup = (issueKey, ...rest) => synced(issueKey, withLock(issueKey, () => setupNow(issueKey, ...rest)));
+export const cancelOrder = (issueKey, ...rest) => synced(issueKey, withLock(issueKey, () => cancelOrderNow(issueKey, ...rest)));
+export const submitCount = (issueKey, ...rest) => synced(issueKey, withLock(issueKey, () => submitCountNow(issueKey, ...rest)));
+export const resetCounts = (issueKey, ...rest) => synced(issueKey, withLock(issueKey, () => resetCountsNow(issueKey, ...rest)));
+export const recordInvoice = (issueKey, ...rest) => synced(issueKey, withLock(issueKey, () => recordInvoiceNow(issueKey, ...rest)));
+export const approveInvoice = (issueKey, ...rest) => synced(issueKey, withLock(issueKey, () => approveInvoiceNow(issueKey, ...rest)));
+export const setPayout = (issueKey, ...rest) => synced(issueKey, withLock(issueKey, () => setPayoutNow(issueKey, ...rest)));
+export const verifySupplier = (issueKey, ...rest) => synced(issueKey, withLock(issueKey, () => verifySupplierNow(issueKey, ...rest)));
+export const confirmCallback = (issueKey, ...rest) => synced(issueKey, withLock(issueKey, () => confirmCallbackNow(issueKey, ...rest)));
 /** One order as the panel shows it, with its supplier's register entry and the site settings. */
 export async function viewOf(issueKey, accountId) {
   const settings = await getSettings();
@@ -586,7 +676,7 @@ export async function summaryOf(issueKey) {
   const po = await load(issueKey);
   return summary(issueKey, po ? compose(po, await getSupplier(po.supplier)) : po, Date.now(), settings);
 }
-export const withdrawInvoice = (issueKey, ...rest) => withLock(issueKey, () => withdrawInvoiceNow(issueKey, ...rest));
+export const withdrawInvoice = (issueKey, ...rest) => synced(issueKey, withLock(issueKey, () => withdrawInvoiceNow(issueKey, ...rest)));
 /** Admin only. Releases the claim held by another order, then refreshes this order's duplicate check. */
 export async function releaseClaim(issueKey, accountId) {
   if (!(await isJiraAdmin())) fail('Only a Jira admin can release an invoice held by another order.');
@@ -604,10 +694,10 @@ export async function releaseClaim(issueKey, accountId) {
     return fresh;
   });
 }
-export const confirmSeparate = (issueKey, ...rest) => withLock(issueKey, () => confirmSeparateNow(issueKey, ...rest));
+export const confirmSeparate = (issueKey, ...rest) => synced(issueKey, withLock(issueKey, () => confirmSeparateNow(issueKey, ...rest)));
 // Payment takes the order's lock, then the supplier's (always in that order), so two orders for the
 // same supplier and amount cannot both pass the "paid recently" check at the same moment.
 export const requestPayment = async (issueKey, ...rest) => {
   const supplier = (await load(issueKey))?.supplier;
-  return withLock(issueKey, () => (supplier ? withLock(`sup:${supplier}`, () => requestPaymentNow(issueKey, ...rest)) : requestPaymentNow(issueKey, ...rest)));
+  return synced(issueKey, withLock(issueKey, () => (supplier ? withLock(`sup:${supplier}`, () => requestPaymentNow(issueKey, ...rest)) : requestPaymentNow(issueKey, ...rest))));
 };
