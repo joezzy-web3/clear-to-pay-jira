@@ -15,7 +15,7 @@ const state = async (key, accountId) => {
   const settings = await svc.getSettings();
   // A missing attachment list must never hide the order or a decision just made.
   const attachments = await svc.attachments(key).catch(() => []);
-  const view = svc.view(await svc.load(key), accountId, Date.now(), settings);
+  const view = await svc.viewOf(key, accountId);
   // Only asked when it matters: an admin can release an invoice held by another order.
   const isAdmin = view?.duplicate?.sameFile ? await svc.isJiraAdmin().catch(() => false) : false;
   return { state: view, attachments, settings: { demoMode: settings.demoMode }, isAdmin };
@@ -28,6 +28,8 @@ resolver.define('count', wrap(async (req) => { await svc.submitCount(issueOf(req
 resolver.define('resetCounts', wrap(async (req) => { await svc.resetCounts(issueOf(req), req.context.accountId); return state(issueOf(req), req.context.accountId); }));
 resolver.define('recordInvoice', wrap(async (req) => { await svc.recordInvoice(issueOf(req), req.context.accountId, req.payload); return state(issueOf(req), req.context.accountId); }));
 resolver.define('approve', wrap(async (req) => { await svc.approveInvoice(issueOf(req), req.context.accountId); return state(issueOf(req), req.context.accountId); }));
+resolver.define('verifySupplier', wrap(async (req) => { await svc.verifySupplier(issueOf(req), req.context.accountId, req.payload?.name); return state(issueOf(req), req.context.accountId); }));
+resolver.define('confirmCallback', wrap(async (req) => { await svc.confirmCallback(issueOf(req), req.context.accountId); return state(issueOf(req), req.context.accountId); }));
 resolver.define('withdrawInvoice', wrap(async (req) => { await svc.withdrawInvoice(issueOf(req), req.context.accountId); return state(issueOf(req), req.context.accountId); }));
 resolver.define('releaseClaim', wrap(async (req) => { await svc.releaseClaim(issueOf(req), req.context.accountId); return state(issueOf(req), req.context.accountId); }));
 resolver.define('confirmSeparate', wrap(async (req) => { await svc.confirmSeparate(issueOf(req), req.context.accountId); return state(issueOf(req), req.context.accountId); }));
@@ -39,6 +41,9 @@ export const handler = resolver.getDefinitions();
 // ---------- admin page (Jira admins only) ----------
 const admin = new Resolver();
 admin.define('getSettings', wrap(async () => ({ settings: await svc.getSettings(), isAdmin: await svc.isJiraAdmin() })));
+admin.define('setApprovers', wrap(async (req) => ({ settings: await svc.setApprovers(req.context.accountId, req.payload?.approvers), isAdmin: true })));
+admin.define('listSuppliers', wrap(async () => ({ suppliers: await svc.listSuppliers() })));
+admin.define('unverifySupplier', wrap(async (req) => { await svc.unverifySupplier(req.context.accountId, req.payload?.supplier); return { suppliers: await svc.listSuppliers() }; }));
 admin.define('setDemoMode', wrap(async (req) => ({ settings: await svc.setDemoMode(req.context.accountId, req.payload?.on), isAdmin: true })));
 export const adminHandler = admin.getDefinitions();
 
@@ -59,7 +64,7 @@ const callerOf = (payload, ctx) => accountOf(payload, ctx) ?? (() => {
 export const getOrder = text(async (payload) => {
   const key = svc.checkIssueKey(payload.issueKey);
   await svc.assertCanSee(key);
-  return svc.summary(key, await svc.load(key), Date.now(), await svc.getSettings());
+  return svc.summaryOf(key);
 });
 
 export const checkInvoice = text(async (payload) => {
@@ -68,7 +73,7 @@ export const checkInvoice = text(async (payload) => {
   const po = await svc.load(key);
   if (!po) return `${key} has no Clear to Pay order yet.`;
   const exp = expectedAmount(po);
-  const d = decide(svc.effective(po, await svc.getSettings()));
+  const d = decide(await svc.evaluated(po));
   const match = !po.invoice ? 'No invoice is recorded yet.'
     : exp === null ? `Invoice asks for ${fromMinor(po.invoice.amountMinor)} ${po.currency}; the counted value is not known until both gate counts are in and agree.`
       : po.invoice.amountMinor === exp ? `Three-way match: order, counted delivery and invoice agree at ${fromMinor(exp)} ${po.currency}.`
@@ -91,7 +96,7 @@ export const requestPayment = text(async (payload, ctx) => {
   return d.verdict === 'CLEARED'
     ? await (async () => {
       const po = await svc.load(key);
-      return `VERDICT: CLEARED\n${key} is cleared to pay ${fromMinor(po.invoice.amountMinor)} ${po.currency} to the supplier’s payout account ${po.payout.account}. All four checks passed: the receiver and the supplier’s rep both counted ${po.counts.receiver.qty}, the invoice ${quoteData(po.invoice.file)} matches what was counted, the supplier approved that exact invoice (fingerprint ${po.invoice.sha256.slice(0, 12)}…), and the payout account waited out its safety hold. ${d.note ?? 'A comment and the cleared-to-pay label were added to the issue.'}`;
+      return `VERDICT: CLEARED\n${key} is cleared to pay ${fromMinor(po.invoice.amountMinor)} ${po.currency} to the supplier’s payout account ${po.paid.account}. Every check passed: finance verified the supplier, the receiver and the supplier’s rep both counted ${po.counts.receiver.qty}, the invoice ${quoteData(po.invoice.file)} matches what was counted, the supplier approved that exact invoice (fingerprint ${po.invoice.sha256.slice(0, 12)}…), and the payout account waited out its safety hold and was confirmed by callback. ${d.note ?? 'A comment and the cleared-to-pay label were added to the issue.'}`;
     })()
     : `VERDICT: HELD\n${key} cannot be paid yet. ${explain(d.reasons).join(' ')} The decision and your note are recorded on the issue. A note or someone’s say-so is not an approval: only the checks above can clear it.`;
 });
@@ -106,7 +111,7 @@ export const validate = async (event) => {
     const po = key ? await svc.load(key) : null;
     if (!po) return { result: true };
     if (po.paid) return { result: true };
-    const d = decide(svc.effective(po, await svc.getSettings()));
+    const d = decide(await svc.evaluated(po));
     return {
       result: false,
       errorMessage: `Clear to Pay: ${key} is not cleared to pay yet. Still needed: ${shortReasons(d.reasons)}. Open the Clear to Pay panel for details.`.slice(0, 1000),

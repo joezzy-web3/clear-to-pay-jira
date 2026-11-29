@@ -4,7 +4,7 @@
 import * as forgeApi from '@forge/api';
 const { route } = forgeApi;
 const api = forgeApi.default?.asUser ? forgeApi.default : forgeApi.default?.default ?? forgeApi;
-import { kvs } from '@forge/kvs';
+import { kvs, WhereConditions } from '@forge/kvs';
 import { createHash, randomUUID } from 'node:crypto';
 import { decide, checkSetup, checkBuyer, visibleCounts, roleOf, explain, toMinor, fromMinor, expectedAmount, holdEndsAt, countedQty, holdText, overDelivered, quoteData, MIN_HOLD_HOURS } from './rules.js';
 
@@ -57,9 +57,72 @@ export async function withLock(name, fn, { tries = 40, waitMs = 100 } = {}) {
   fail('Someone else is changing this order right now. Try again in a moment.');
 }
 
+// ---------- supplier register (A2/F2) ----------
+// One record per supplier: who finance verified it as, and its one payout account.
+// supplier:<accountId> = { name, verifiedBy, verifiedAt, payout: { account, digest, setAt, callback }, orders: [issueKeys] }
+const SUPPLIER = (id) => `supplier:${id}`;
+export const getSupplier = async (id) => (id ? (await kvs.get(SUPPLIER(id))) ?? null : null);
+const saveSupplier = (id, rec) => kvs.set(SUPPLIER(id), rec);
+
+/** The order as the rules see it: its supplier's verification and payout come from the register. */
+export function compose(po, rec) {
+  if (!po) return po;
+  const verified = Boolean(rec?.verifiedAt && ![po.buyer, po.supplier, po.rep].includes(rec.verifiedBy));
+  return {
+    ...po,
+    payout: rec?.payout ?? po.payout ?? null,
+    supplierCheck: { verified, name: rec?.name ?? null, by: rec?.verifiedBy ?? null, at: rec?.verifiedAt ?? null },
+  };
+}
+/** Everything the rules need for one order: register, demo-mode setting, then the order itself. */
+export async function evaluated(po, settings) {
+  if (!po) return po;
+  return effective(compose(po, await getSupplier(po.supplier)), settings ?? (await getSettings()));
+}
+
 // ---------- site settings ----------
 const SETTINGS = 'settings';
-export const getSettings = async () => ({ demoMode: false, ...((await kvs.get(SETTINGS)) ?? {}) });
+export const getSettings = async () => ({ demoMode: false, approvers: [], ...((await kvs.get(SETTINGS)) ?? {}) });
+const isApprover = (settings, accountId) => Boolean(accountId && settings.approvers?.includes(accountId));
+
+/** Finance approvers verify suppliers and confirm bank-detail callbacks. Jira admins choose them. */
+export async function setApprovers(accountId, list) {
+  if (!(await isJiraAdmin())) fail('Only a Jira admin can choose finance approvers.');
+  const approvers = [...new Set((Array.isArray(list) ? list : []).filter((x) => typeof x === 'string' && x.trim() && x.length <= 128))].slice(0, 25);
+  const next = { ...(await getSettings()), approvers, approversBy: accountId, approversAt: Date.now() };
+  await kvs.set(SETTINGS, next);
+  return next;
+}
+
+/** Jira admins: every supplier in the register (newest first is not guaranteed; storage lists by key). */
+export async function listSuppliers() {
+  if (!(await isJiraAdmin())) fail('Only a Jira admin can see the supplier register.');
+  const out = [];
+  let cursor;
+  for (let page = 0; page < 10; page++) {
+    let q = kvs.query().where('key', WhereConditions.beginsWith('supplier:')).limit(50);
+    if (cursor) q = q.cursor(cursor);
+    const res = await q.getMany();
+    for (const { key, value } of res.results ?? []) {
+      out.push({ accountId: key.slice('supplier:'.length), name: value.name ?? null, verifiedBy: value.verifiedBy ?? null, verifiedAt: value.verifiedAt ?? null,
+        payout: value.payout ? { account: value.payout.account, setAt: value.payout.setAt, callback: Boolean(value.payout.callback) } : null, orders: (value.orders ?? []).length });
+    }
+    cursor = res.nextCursor;
+    if (!cursor) break;
+  }
+  return out;
+}
+
+/** Jira admins: take back a supplier's verification. Its orders are held until finance verifies it again. */
+export async function unverifySupplier(adminId, supplierId) {
+  if (!(await isJiraAdmin())) fail('Only a Jira admin can remove a supplier’s verification.');
+  return withLock(`sup:${supplierId}`, async () => {
+    const rec = await getSupplier(supplierId) ?? fail('That supplier is not in the register.');
+    rec.verifiedBy = null; rec.verifiedAt = null; rec.unverifiedBy = adminId; rec.unverifiedAt = Date.now();
+    await saveSupplier(supplierId, rec);
+    return rec;
+  });
+}
 export async function isJiraAdmin() {
   const res = await api.asUser().requestJira(route`/rest/api/3/mypermissions?permissions=ADMINISTER`);
   return res.ok && Boolean((await res.json()).permissions?.ADMINISTER?.havePermission);
@@ -133,7 +196,7 @@ async function fingerprint(attachmentId) {
 // ---------- what the panel and the agent see ----------
 
 export function view(rawPo, accountId, now = Date.now(), settings = null) {
-  const po = settings ? effective(rawPo, settings) : rawPo;
+  const po = rawPo && settings ? effective(rawPo, settings) : rawPo;
   if (!po) return { exists: false };
   const d = decide(po, now);
   const exp = expectedAmount(po);
@@ -148,7 +211,9 @@ export function view(rawPo, accountId, now = Date.now(), settings = null) {
     overDelivered: overDelivered(po),
     invoice: po.invoice ? { file: po.invoice.file, amount: fromMinor(po.invoice.amountMinor), sha256: po.invoice.sha256, by: po.invoice.by, at: po.invoice.at } : null,
     approval: po.supplierApproval ? { amount: fromMinor(po.supplierApproval.amountMinor), sha256: po.supplierApproval.sha256, at: po.supplierApproval.at } : null,
-    payout: po.payout ? { account: po.payout.account, setAt: po.payout.setAt, holdEndsAt: holdEndsAt(po) } : null,
+    payout: po.payout ? { account: po.payout.account, setAt: po.payout.setAt, holdEndsAt: holdEndsAt(po), callback: po.payout.callback ? { by: po.payout.callback.by, at: po.payout.callback.at } : null } : null,
+    supplierCheck: po.supplierCheck ?? { verified: false },
+    isApprover: Boolean(settings && isApprover(settings, accountId)),
     duplicate: po.duplicate ? { sameFile: po.duplicate.sameFile, alsoOn: po.duplicate.alsoOn ?? [], similar: po.duplicate.similar.map((p) => p.key), confirmed: Boolean(po.invoice && po.duplicate.confirmed?.sha256 === po.invoice.sha256) } : null,
     paid: Boolean(po.paid),
     decision: { verdict: d.verdict, reasons: d.reasons, explained: explain(d.reasons) },
@@ -158,7 +223,7 @@ export function view(rawPo, accountId, now = Date.now(), settings = null) {
 
 /** Plain-language summary for the agent. */
 export function summary(issueKey, rawPo, now = Date.now(), settings = null) {
-  const po = settings ? effective(rawPo, settings) : rawPo;
+  const po = rawPo && settings ? effective(rawPo, settings) : rawPo;
   if (!po) return `${issueKey} has no Clear to Pay order yet. A buyer sets one up from the Clear to Pay panel on the issue.`;
   const d = decide(po, now);
   const q = countedQty(po);
@@ -171,7 +236,8 @@ export function summary(issueKey, rawPo, now = Date.now(), settings = null) {
     `Invoice: ${po.invoice ? `${quoteData(po.invoice.file)}, ${fromMinor(po.invoice.amountMinor)} ${po.currency}, fingerprint ${po.invoice.sha256.slice(0, 12)}…` : 'none recorded'}${exp !== null ? `; the counted delivery is worth ${fromMinor(exp)} ${po.currency}` : ''}.`,
     ...(po.duplicate?.sameFile ? [`DUPLICATE: this exact invoice file is already approved on ${po.duplicate.sameFile}.`] : po.duplicate?.alsoOn?.length ? [`Warning: this exact invoice file is also recorded on ${po.duplicate.alsoOn.join(', ')}. Only one of them can have it approved.`] : po.duplicate?.similar?.length ? [`Possible duplicate: this supplier was paid the same amount on ${po.duplicate.similar.map((p) => p.key).join(', ')} in the last 30 days${po.duplicate.confirmed ? '; the buyer confirmed this is a separate invoice' : '; the buyer has not confirmed it is separate'}.`] : []),
     `Supplier approval: ${po.supplierApproval ? `yes, for ${fromMinor(po.supplierApproval.amountMinor)} ${po.currency}` : 'not yet'}.`,
-    `Payout account: ${po.payout ? `${po.payout.account}, ${now < holdEndsAt(po) ? `in its safety hold until ${new Date(holdEndsAt(po)).toISOString()}` : 'hold passed'}` : 'not set'}.`,
+    `Supplier verified by finance: ${po.supplierCheck?.verified ? `yes, as ${quoteData(po.supplierCheck.name)}` : 'not yet'}.`,
+    `Payout account: ${po.payout ? `${po.payout.account}, ${now < holdEndsAt(po) ? `in its safety hold until ${new Date(holdEndsAt(po)).toISOString()}` : 'hold passed'}, callback ${po.payout.callback ? 'confirmed' : 'NOT confirmed'}` : 'not set'}.`,
     po.paid ? 'Status: CLEARED TO PAY (already decided).' : `If payment were requested now: ${d.verdict}${d.reasons.length ? ` — ${explain(d.reasons).join(' ')}` : '.'}`,
   ];
   return lines.join('\n');
@@ -187,6 +253,11 @@ async function setupNow(issueKey, accountId, p) {
     if (!(await userExists(id))) fail(`The ${who} must be an active person on this site (not a deactivated or app account).`);
   }
   const po = { ...clean, buyer: accountId, counts: {}, createdAt: Date.now() };
+  await withLock(`sup:${po.supplier}`, async () => {
+    const rec = (await getSupplier(po.supplier)) ?? { orders: [] };
+    rec.orders = [...new Set([...(rec.orders ?? []), issueKey])].slice(-500);
+    await saveSupplier(po.supplier, rec);
+  });
   log(po, { by: accountId, what: `Order set up: ${po.qty} × ${po.item} at ${fromMinor(po.unitPriceMinor)} ${po.currency}. Payout hold ${holdText(po.holdHours)}.` });
   await save(issueKey, po);
   await comment(issueKey, ['Clear to Pay: order set up', `${po.qty} × ${po.item} at ${fromMinor(po.unitPriceMinor)} ${po.currency}. Payment clears only when both gate counts agree, the invoice matches what was counted, the supplier approves that exact invoice, and its payout account has waited out its hold.`]);
@@ -319,19 +390,71 @@ async function approveInvoiceNow(issueKey, accountId) {
   return po;
 }
 
+/** The supplier has one payout account for all its orders. A change restarts the hold on every unpaid order
+ *  of that supplier and needs a fresh callback. Only a masked form and a salted digest are stored. */
 async function setPayoutNow(issueKey, accountId, account) {
   const po = await load(issueKey) ?? fail('No order on this issue.');
   if (accountId !== po.supplier) fail('Only the supplier can set where it is paid.');
   const raw = String(account ?? '').replace(/\s+/g, '');
   if (raw.length < 6 || raw.length > 40 || !/^[A-Za-z0-9]+$/.test(raw)) fail('Enter the account number or IBAN, letters and digits only.');
   const masked = `…${raw.slice(-4)}`;
-  const digest = createHash('sha256').update(`${issueKey}:${raw.toUpperCase()}`).digest('hex');
-  if (po.payout?.digest === digest) fail('That is already the payout account. Nothing changed, and the hold was not restarted.');
-  const changed = Boolean(po.payout);
-  po.payout = { account: masked, digest, setAt: Date.now() };
-  log(po, { by: accountId, what: changed ? `Payout account CHANGED to ${masked}. Safety hold of ${holdText(po.holdHours)} restarts.` : `Payout account set to ${masked}. Safety hold of ${holdText(po.holdHours)} starts.` });
+  const digest = createHash('sha256').update(`${po.supplier}:${raw.toUpperCase()}`).digest('hex');
+  const { changed, others } = await withLock(`sup:${po.supplier}`, async () => {
+    const rec = (await getSupplier(po.supplier)) ?? { orders: [issueKey] };
+    if (rec.payout?.digest === digest) fail('That is already this supplier’s payout account. Nothing changed, and the hold was not restarted.');
+    const had = Boolean(rec.payout || po.payout);
+    rec.payout = { account: masked, digest, setAt: Date.now(), callback: null };
+    await saveSupplier(po.supplier, rec);
+    return { changed: had, others: (rec.orders ?? []).filter((k) => k !== issueKey) };
+  });
+  delete po.payout; // the register holds it now
+  log(po, { by: accountId, what: changed ? `Payout account CHANGED to ${masked}. Safety hold of ${holdText(po.holdHours)} restarts, and a callback is needed.` : `Payout account set to ${masked}. Safety hold of ${holdText(po.holdHours)} starts, and a callback is needed.` });
   await save(issueKey, po);
-  if (changed) await comment(issueKey, ['Clear to Pay: payout account changed', `The supplier’s payout account changed to ${masked}. No payment can clear for ${holdText(po.holdHours)}. If you did not expect this, call the supplier on a number you already know.`]);
+  if (changed) {
+    const msg = ['Clear to Pay: payout account changed', `The supplier’s payout account changed to ${masked}. No payment to this supplier can clear until its hold ends and someone confirms the change by calling the supplier on a number already on file.`];
+    for (const k of [issueKey, ...others]) {
+      const o = k === issueKey ? po : await load(k).catch(() => null);
+      if (o && !o.paid) { try { await comment(k, msg); } catch { /* best effort */ } }
+    }
+  }
+  return po;
+}
+
+/** Finance verifies a supplier once. The verifier cannot be this order's buyer, supplier or supplier's rep. */
+async function verifySupplierNow(issueKey, accountId, name) {
+  const po = await load(issueKey) ?? fail('No order on this issue.');
+  const settings = await getSettings();
+  if (!isApprover(settings, accountId)) fail('Only a finance approver can verify a supplier. A Jira admin chooses them in Clear to Pay settings.');
+  if ([po.buyer, po.supplier, po.rep].includes(accountId)) fail('The buyer, the supplier and its rep cannot verify this supplier. Ask another finance approver.');
+  const clean = String(name ?? '').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80);
+  if (clean.length < 2) fail('Enter the supplier’s legal name as it is on your vendor file.');
+  await withLock(`sup:${po.supplier}`, async () => {
+    const rec = (await getSupplier(po.supplier)) ?? { orders: [issueKey] };
+    rec.name = clean; rec.verifiedBy = accountId; rec.verifiedAt = Date.now();
+    await saveSupplier(po.supplier, rec);
+  });
+  log(po, { by: accountId, what: `Finance verified the supplier as ${quoteData(clean)}.` });
+  await save(issueKey, po);
+  return po;
+}
+
+/** After new bank details, the buyer or a finance approver confirms them by calling the supplier on a number already on file. */
+async function confirmCallbackNow(issueKey, accountId) {
+  const po = await load(issueKey) ?? fail('No order on this issue.');
+  const settings = await getSettings();
+  if (accountId !== po.buyer && !isApprover(settings, accountId)) fail('Only the buyer or a finance approver can confirm the callback.');
+  if ([po.supplier, po.rep].includes(accountId)) fail('The supplier and its rep cannot confirm their own bank details.');
+  const account = await withLock(`sup:${po.supplier}`, async () => {
+    const rec = await getSupplier(po.supplier);
+    if (!rec?.payout) fail('The supplier has not set a payout account yet.');
+    if (rec.payout.callback) fail('The callback for this account is already confirmed.');
+    rec.payout.callback = { by: accountId, at: Date.now() };
+    await saveSupplier(po.supplier, rec);
+    return rec.payout.account;
+  });
+  log(po, { by: accountId, what: `Callback confirmed: the supplier was called on a number already on file and confirmed the account ${account}.` });
+  await save(issueKey, po);
+  try { await comment(issueKey, ['Clear to Pay: bank details confirmed by callback', `The account ${account} was confirmed by calling the supplier on a number already on file.`]); } catch { /* logged */ }
   return po;
 }
 
@@ -356,20 +479,21 @@ export const effective = (po, settings) => (po && po.holdHours < MIN_HOLD_HOURS 
 async function requestPaymentNow(issueKey, accountId, note = '') {
   const po = await load(issueKey) ?? fail('No order on this issue.');
   if (po.invoice && !po.paid) po.duplicate = await findDuplicates(issueKey, po);
-  const d = decide(effective(po, await getSettings()));
+  const ev = await evaluated(po);
+  const d = decide(ev);
   if (po.paid) d.paidAt = po.paid.at;
   const who = accountId ?? 'agent';
   const said = note ? quoteData(note, 300) : '';
   if (d.verdict === 'CLEARED') {
-    po.paid = { at: Date.now(), by: who, amountMinor: po.invoice.amountMinor };
-    log(po, { by: who, what: `Payment requested${said ? ` (${said})` : ''}: CLEARED. ${fromMinor(po.invoice.amountMinor)} ${po.currency} to ${po.payout.account}.` });
+    po.paid = { at: Date.now(), by: who, amountMinor: po.invoice.amountMinor, account: ev.payout.account };
+    log(po, { by: who, what: `Payment requested${said ? ` (${said})` : ''}: CLEARED. ${fromMinor(po.invoice.amountMinor)} ${po.currency} to ${ev.payout.account}.` });
     await save(issueKey, po);
     // Saved as paid. Nothing below may turn that into an error for the caller.
     const pk = PAID(po.supplier, po.invoice.amountMinor);
     try { await kvs.set(pk, [{ key: issueKey, at: Date.now() }, ...((await kvs.get(pk)) ?? [])].slice(0, 50)); } catch { d.note = 'The duplicate-check record could not be written.'; }
     // The decision is saved. If Jira refuses the label or comment, the payment is still cleared.
     try { await addLabel(issueKey, 'cleared-to-pay'); } catch { d.note = 'The cleared-to-pay label could not be added.'; }
-    try { await comment(issueKey, ['Clear to Pay: CLEARED TO PAY', `${fromMinor(po.invoice.amountMinor)} ${po.currency} to the supplier’s payout account ${po.payout.account}. Counts agreed, the invoice matches what was counted, the supplier approved this exact invoice (fingerprint ${po.invoice.sha256.slice(0, 12)}…), and the payout account has waited out its hold.`]); } catch { d.note = 'The Jira comment could not be added.'; }
+    try { await comment(issueKey, ['Clear to Pay: CLEARED TO PAY', `${fromMinor(po.invoice.amountMinor)} ${po.currency} to the supplier’s payout account ${ev.payout.account}. Finance verified the supplier, counts agreed, the invoice matches what was counted, the supplier approved this exact invoice (fingerprint ${po.invoice.sha256.slice(0, 12)}…), and the payout account waited out its hold and was confirmed by callback.`]); } catch { d.note = 'The Jira comment could not be added.'; }
   } else {
     log(po, { by: who, what: `Payment requested${said ? ` (${said})` : ''}: HELD. ${explain(d.reasons).join(' ')}` });
     await save(issueKey, po);
@@ -386,6 +510,19 @@ export const resetCounts = (issueKey, ...rest) => withLock(issueKey, () => reset
 export const recordInvoice = (issueKey, ...rest) => withLock(issueKey, () => recordInvoiceNow(issueKey, ...rest));
 export const approveInvoice = (issueKey, ...rest) => withLock(issueKey, () => approveInvoiceNow(issueKey, ...rest));
 export const setPayout = (issueKey, ...rest) => withLock(issueKey, () => setPayoutNow(issueKey, ...rest));
+export const verifySupplier = (issueKey, ...rest) => withLock(issueKey, () => verifySupplierNow(issueKey, ...rest));
+export const confirmCallback = (issueKey, ...rest) => withLock(issueKey, () => confirmCallbackNow(issueKey, ...rest));
+/** One order as the panel shows it, with its supplier's register entry and the site settings. */
+export async function viewOf(issueKey, accountId) {
+  const settings = await getSettings();
+  const po = await load(issueKey);
+  return view(po ? compose(po, await getSupplier(po.supplier)) : po, accountId, Date.now(), settings);
+}
+export async function summaryOf(issueKey) {
+  const settings = await getSettings();
+  const po = await load(issueKey);
+  return summary(issueKey, po ? compose(po, await getSupplier(po.supplier)) : po, Date.now(), settings);
+}
 export const withdrawInvoice = (issueKey, ...rest) => withLock(issueKey, () => withdrawInvoiceNow(issueKey, ...rest));
 /** Admin only. Releases the claim held by another order, then refreshes this order's duplicate check. */
 export async function releaseClaim(issueKey, accountId) {

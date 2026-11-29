@@ -1,10 +1,10 @@
 // Audit 2 (28 Nov): each test states the behaviour the app should have. Every test here FAILS on 85a2fa2.
 import { test, mock, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { makeFakes } from './fakes.js';
+import { makeFakes, passSupplierChecks } from './fakes.js';
 
 const f = makeFakes();
-mock.module('@forge/kvs', { namedExports: { kvs: f.kvs } });
+mock.module('@forge/kvs', { namedExports: { kvs: f.kvs, WhereConditions: f.WhereConditions } });
 mock.module('@forge/api', { defaultExport: f.api, namedExports: { route: f.route } });
 class FakeResolver { constructor() { this.d = {}; } define(k, fn) { this.d[k] = fn; } getDefinitions() { return this.d; } }
 mock.module('@forge/resolver', { defaultExport: FakeResolver });
@@ -27,10 +27,7 @@ async function ready(key, { id = '10', bytes = 'invoice 200.00', o = order } = {
   f.files.set(key, [{ id, filename: `inv-${id}.pdf`, bytes }]);
   await svc.recordInvoice(key, 'B', { attachmentId: id, amount: '200.00' });
   await svc.approveInvoice(key, 'S');
-  await svc.setPayout(key, 'S', '0123456789');
-  const po = f.store.get(`po:${key}`);
-  po.payout.setAt -= 25 * 3_600_000;
-  f.store.set(`po:${key}`, po);
+  await passSupplierChecks(f, svc, key);
 }
 const comments = () => f.calls.filter((c) => c.method === 'POST' && /\/comment$/.test(c.url)).map((c) => JSON.parse(c.body).body);
 const texts = (doc) => doc.content.flatMap((p) => p.content.map((t) => t.text));
@@ -84,9 +81,9 @@ test('A4-1: a 2-minute hold set during demo mode stops working once an admin tur
   await svc.setDemoMode('ADMIN', true);
   await ready(K, { o: { ...order, holdHours: 2 / 60 } });
   await svc.setDemoMode('ADMIN', false);
-  const po = f.store.get(`po:${K}`);
-  po.payout.setAt = Date.now() - 3 * 60_000; // bank details changed 3 minutes ago
-  f.store.set(`po:${K}`, po);
+  const rec = f.store.get('supplier:S');
+  rec.payout.setAt = Date.now() - 3 * 60_000; // bank details changed 3 minutes ago (now kept per supplier)
+  f.store.set('supplier:S', rec);
   const d = await svc.requestPayment(K, 'B');
   assert.equal(d.verdict, 'HELD'); // today: CLEARED
 });

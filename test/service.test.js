@@ -1,10 +1,10 @@
 // Service tests (A13): service.js against in-memory Forge storage and a stubbed Jira.
 import { test, mock, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { makeFakes } from './fakes.js';
+import { makeFakes, passSupplierChecks } from './fakes.js';
 
 const f = makeFakes();
-mock.module('@forge/kvs', { namedExports: { kvs: f.kvs } });
+mock.module('@forge/kvs', { namedExports: { kvs: f.kvs, WhereConditions: f.WhereConditions } });
 mock.module('@forge/api', { defaultExport: f.api, namedExports: { route: f.route } });
 const svc = await import('../src/service.js');
 
@@ -20,10 +20,7 @@ async function readyToPay() {
   f.files.set(K, [{ id: '10', filename: 'inv.pdf', bytes: 'invoice 200.00' }]);
   await svc.recordInvoice(K, 'B', { attachmentId: '10', amount: '200.00' });
   await svc.approveInvoice(K, 'S');
-  await svc.setPayout(K, 'S', '0123456789');
-  const po = f.store.get(`po:${K}`);
-  po.payout.setAt -= 25 * 3_600_000; // the hold has passed
-  f.store.set(`po:${K}`, po);
+  await passSupplierChecks(f, svc, K);
 }
 
 test('A3: two counts sealed at the same moment are both kept', async () => {
@@ -137,4 +134,58 @@ test('A6: an admin can release a file held by an unpaid order, never one already
   f.files.set('PO-5', [{ id: '55', filename: 'again.pdf', bytes: 'invoice 200.00' }]);
   await svc.recordInvoice('PO-5', 'B', { attachmentId: '55', amount: '200.00' });
   await assert.rejects(svc.releaseClaim('PO-5', 'ADMIN'), /already paid/);
+});
+
+// ---------- A2/F2: supplier register, one payout per supplier, callback ----------
+
+test('A2: the buyer cannot verify its own supplier, and nor can the supplier or its rep', async () => {
+  await svc.setup(K, 'B', order);
+  await svc.setApprovers('ADMIN', ['B', 'S', 'P', 'F']);
+  for (const who of ['B', 'S', 'P']) await assert.rejects(svc.verifySupplier(K, who, 'Rice Ltd'), /cannot verify/);
+  await assert.rejects(svc.verifySupplier(K, 'R', 'Rice Ltd'), /Only a finance approver/);
+  await svc.verifySupplier(K, 'F', 'Rice Ltd');
+  assert.equal(f.store.get('supplier:S').verifiedBy, 'F');
+});
+
+test('A2: a supplier verified by someone who later turns out to be this order’s buyer does not count', async () => {
+  f.store.set('supplier:S', { name: 'Rice Ltd', verifiedBy: 'B', verifiedAt: Date.now(), orders: [] });
+  await svc.setup(K, 'B', order);
+  assert.equal((await svc.viewOf(K, 'B')).supplierCheck.verified, false);
+});
+
+test('F2: everything else passing, an unverified supplier is held', async () => {
+  await readyToPay();
+  const rec = f.store.get('supplier:S'); rec.verifiedAt = null; f.store.set('supplier:S', rec);
+  assert.deepEqual((await svc.requestPayment(K, 'B')).reasons, ['SUPPLIER_NOT_VERIFIED']);
+});
+
+test('F2: a bank change on one order restarts the hold and needs a new callback on all that supplier’s unpaid orders', async () => {
+  await readyToPay(); // PO-1 ready to pay, supplier verified, callback done, hold passed
+  await svc.setup('PO-2', 'B', order);
+  f.calls.length = 0;
+  await svc.setPayout('PO-2', 'S', '9999888877'); // new account, set from another order
+  const d = await svc.requestPayment(K, 'B');
+  assert.deepEqual(d.reasons, ['PAYOUT_IN_HOLD', 'CALLBACK_NOT_CONFIRMED']);
+  const warned = f.calls.filter((c) => c.method === 'POST' && /\/comment$/.test(c.url)).map((c) => c.url);
+  assert.ok(warned.some((u) => u.includes('PO-1')) && warned.some((u) => u.includes('PO-2')));
+  await assert.rejects(svc.setPayout(K, 'S', '9999888877'), /already this supplier’s payout account/);
+});
+
+test('F2: only the buyer or a finance approver confirms a callback, never the supplier or its rep', async () => {
+  await svc.setup(K, 'B', order);
+  await svc.setApprovers('ADMIN', ['F']);
+  await svc.setPayout(K, 'S', '0123456789');
+  for (const who of ['S', 'P', 'R']) await assert.rejects(svc.confirmCallback(K, who));
+  await svc.confirmCallback(K, 'F');
+  await assert.rejects(svc.confirmCallback(K, 'B'), /already confirmed/);
+});
+
+test('F2: admins can list the register and take back a verification', async () => {
+  await readyToPay();
+  const list = await svc.listSuppliers();
+  assert.equal(list.length, 1);
+  assert.equal(list[0].name, 'Rice Ltd');
+  assert.equal(list[0].payout.account, '…6789');
+  await svc.unverifySupplier('ADMIN', 'S');
+  assert.equal((await svc.viewOf(K, 'B')).supplierCheck.verified, false);
 });

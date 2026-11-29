@@ -8,7 +8,8 @@ const base = () => ({
   counts: { receiver: { qty: 20, at: 1 }, rep: { qty: 20, at: 2 } },
   invoice: { sha256: 'aa', amountMinor: 20000, file: 'inv.pdf' },
   supplierApproval: { sha256: 'aa', amountMinor: 20000 },
-  payout: { account: '…1234', setAt: now - 100 * HOUR },
+  payout: { account: '…1234', setAt: now - 100 * HOUR, callback: { by: 'B', at: now - 99 * HOUR } },
+  supplierCheck: { verified: true },
 });
 
 test('everything matches: cleared', () => assert.deepEqual(decide(base(), now).verdict, 'CLEARED'));
@@ -35,10 +36,13 @@ test('approval must be for the exact invoice recorded', () => {
   assert.deepEqual(decide({ ...base(), supplierApproval: { sha256: 'aa', amountMinor: 19999 } }, now).reasons, ['APPROVAL_FOR_OTHER_INVOICE']);
 });
 
-test('changed bank details wait out the hold', () => {
+test('changed bank details wait out the hold AND need a callback', () => {
   const po = { ...base(), payout: { account: '…9999', setAt: now - 2 * HOUR } };
-  assert.deepEqual(decide(po, now).reasons, ['PAYOUT_IN_HOLD']);
-  assert.equal(decide(po, now + 71 * HOUR).verdict, 'CLEARED');
+  assert.deepEqual(decide(po, now).reasons, ['PAYOUT_IN_HOLD', 'CALLBACK_NOT_CONFIRMED']);
+  assert.deepEqual(decide(po, now + 71 * HOUR).reasons, ['CALLBACK_NOT_CONFIRMED']);
+  const called = { ...po, payout: { ...po.payout, callback: { by: 'B', at: now } } };
+  assert.deepEqual(decide(called, now).reasons, ['PAYOUT_IN_HOLD']);
+  assert.equal(decide(called, now + 71 * HOUR).verdict, 'CLEARED');
   assert.deepEqual(decide({ ...base(), payout: null }, now).reasons, ['NO_PAYOUT']);
 });
 
@@ -126,4 +130,10 @@ test('A8: user text reaches the agent as one quoted, capped line', () => {
   assert.equal(q.includes('\n'), false);
   assert.equal(q.slice(1, -1).includes('"'), false);
   assert.ok(quoteData('y'.repeat(300)).length <= 82);
+});
+
+test('A2: an unverified supplier is held, and an order checked with no supplier information fails closed', () => {
+  assert.deepEqual(decide({ ...base(), supplierCheck: { verified: false } }, now).reasons, ['SUPPLIER_NOT_VERIFIED']);
+  const { supplierCheck, ...bare } = base();
+  assert.deepEqual(decide(bare, now).reasons, ['SUPPLIER_NOT_VERIFIED']);
 });

@@ -6,7 +6,25 @@ export function makeFakes() {
   const store = new Map();
   const calls = [];
   const files = new Map(); // issueKey -> [{ id, filename, bytes }]
+  // Enough of @forge/kvs queries for prefix listing.
+  const WhereConditions = { beginsWith: (v) => ({ condition: 'BEGINS_WITH', values: [v] }) };
+  const query = () => {
+    let prefix = ''; let lim = 100; let start = 0;
+    const b = {
+      where(_p, c) { prefix = c.values[0]; return b; },
+      limit(n) { lim = n; return b; },
+      cursor(c) { start = Number(c) || 0; return b; },
+      async getMany() {
+        await tick();
+        const keys = [...store.keys()].filter((k) => k.startsWith(prefix)).sort();
+        const page = keys.slice(start, start + lim);
+        return { results: page.map((key) => ({ key, value: JSON.parse(JSON.stringify(store.get(key))) })), nextCursor: start + lim < keys.length ? String(start + lim) : undefined };
+      },
+    };
+    return b;
+  };
   const kvs = {
+    query,
     async get(k) { await tick(); const v = store.get(k); return v === undefined ? undefined : JSON.parse(JSON.stringify(v)); },
     async set(k, v, opts) {
       await tick();
@@ -33,5 +51,14 @@ export function makeFakes() {
   };
   const api = { asUser: () => ({ requestJira }), asApp: () => ({ requestJira }) };
   const route = (strings, ...vals) => strings.reduce((s, x, i) => s + x + (i < vals.length ? encodeURIComponent(vals[i]) : ''), '');
-  return { store, calls, files, kvs, api, route };
+  return { store, calls, files, kvs, api, route, WhereConditions };
+}
+
+/** Finance verifies supplier S, the supplier sets its account, the buyer confirms the callback, and the hold has passed. */
+export async function passSupplierChecks(f, svc, key, { aged = true } = {}) {
+  if (!(f.store.get('settings')?.approvers ?? []).includes('F')) await svc.setApprovers('ADMIN', ['F']);
+  if (!f.store.get('supplier:S')?.verifiedAt) await svc.verifySupplier(key, 'F', 'Rice Ltd');
+  if (!f.store.get('supplier:S')?.payout) await svc.setPayout(key, 'S', '0123456789');
+  if (!f.store.get('supplier:S').payout.callback) await svc.confirmCallback(key, 'B');
+  if (aged) { const r = f.store.get('supplier:S'); r.payout.setAt = Math.min(r.payout.setAt, Date.now() - 25 * 3_600_000); f.store.set('supplier:S', r); }
 }

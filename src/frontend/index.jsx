@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import ForgeReconciler, {
   Box, Stack, Inline, Heading, Text, Strong, Button, Lozenge, SectionMessage, Textfield, Label,
-  UserPicker, Select, User, Spinner, xcss,
+  UserPicker, Select, User, Spinner, Checkbox, xcss,
 } from '@forge/react';
 import { invoke } from '@forge/bridge';
 
@@ -112,15 +112,35 @@ function Invoice({ s, attachments, run, isAdmin }) {
 
 function Payout({ s, run }) {
   const [acct, setAcct] = useState('');
+  const [name, setName] = useState('');
+  const [called, setCalled] = useState(false);
   const inHold = s.payout && Date.now() < s.payout.holdEndsAt;
+  const sc = s.supplierCheck ?? {};
+  const canVerify = s.isApprover && !['buyer', 'supplier', 'rep'].some((r) => s.roles.includes(r));
+  const canCall = (s.roles.includes('buyer') || s.isApprover) && !s.roles.includes('supplier') && !s.roles.includes('rep');
   return (
     <Box xcss={card}>
       <Stack space="space.100">
-        <Heading as="h4">3. Supplier’s payout account</Heading>
-        {s.payout ? <Text>Account {s.payout.account} · {inHold ? `in its safety hold until ${when(s.payout.holdEndsAt)}` : 'hold passed'}</Text> : <Text>Not set yet. Only the supplier can set it.</Text>}
+        <Heading as="h4">3. Supplier and payout account</Heading>
+        {sc.verified
+          ? <Text>✅ Finance verified this supplier as <Strong>{sc.name}</Strong>{sc.at ? ` on ${when(sc.at)}` : ''}.</Text>
+          : <Text>Finance has not verified this supplier yet. A finance approver who is not the buyer, the supplier or its rep checks it once, and that covers all its orders.</Text>}
+        {!sc.verified && canVerify && !s.paid ? (
+          <Inline space="space.100" alignBlock="end">
+            <Box xcss={{ minWidth: '240px' }}><Label labelFor="vname">Supplier’s legal name, as on your vendor file</Label><Textfield id="vname" onChange={(e) => setName(e.target.value)} /></Box>
+            <Button appearance="primary" isDisabled={name.trim().length < 2} onClick={() => run('verifySupplier', { name })}>Verify supplier</Button>
+          </Inline>
+        ) : null}
+        {s.payout ? <Text>Account {s.payout.account} · {inHold ? `in its safety hold until ${when(s.payout.holdEndsAt)}` : 'hold passed'} · {s.payout.callback ? 'callback confirmed' : 'callback not confirmed yet'}</Text> : <Text>No payout account yet. Only the supplier can set it, and it is used for all its orders.</Text>}
+        {s.payout && !s.payout.callback && canCall && !s.paid ? (
+          <Stack space="space.050">
+            <Checkbox id="called" isChecked={called} onChange={() => setCalled(!called)} label={`I called the supplier on a number already on file (not one from an email or the invoice) and they confirmed the account ending ${s.payout.account.replace('…', '')}.`} />
+            <Inline><Button appearance="primary" isDisabled={!called} onClick={() => run('confirmCallback')}>Confirm callback</Button></Inline>
+          </Stack>
+        ) : null}
         {s.roles.includes('supplier') && !s.paid ? (
           <Inline space="space.100" alignBlock="end">
-            <Box><Label labelFor="acct">{s.payout ? 'Change account (restarts the hold)' : 'Account number or IBAN'}</Label><Textfield id="acct" onChange={(e) => setAcct(e.target.value)} /></Box>
+            <Box><Label labelFor="acct">{s.payout ? 'Change account (restarts the hold on all your unpaid orders)' : 'Account number or IBAN'}</Label><Textfield id="acct" onChange={(e) => setAcct(e.target.value)} /></Box>
             <Button appearance="primary" isDisabled={!acct} onClick={() => run('setPayout', { account: acct })}>{s.payout ? 'Change' : 'Save'}</Button>
           </Inline>
         ) : null}
@@ -141,17 +161,20 @@ const DONE = {
       ? `Recorded, but careful: this exact file is also recorded on ${s.duplicate.alsoOn.join(', ')}. Only one order can have it approved. If this order is the mistake, withdraw it below.`
       : `Invoice recorded and fingerprinted (${s.invoice?.sha256?.slice(0, 12)}…). Next: the supplier approves the invoice and amount.`),
   approve: (s) => (s.payout ? 'Invoice approved. Anyone can now ask for payment.' : 'Invoice approved. Next: set the payout account below.'),
-  setPayout: (s) => `Payout account saved. Payment can clear after the safety hold ends (${when(s.payout?.holdEndsAt)}).`,
+  setPayout: (s) => `Payout account saved. Payment can clear after the safety hold ends (${when(s.payout?.holdEndsAt)}) and the buyer or finance confirms it by calling you on a number they already have.`,
+  verifySupplier: (s) => `Supplier verified as ${s.supplierCheck?.name}. This covers all of its orders.`,
+  confirmCallback: () => 'Callback confirmed and recorded on the issue.',
   cancel: () => 'Order cancelled. You can set up a new one.',
   requestPayment: (s) => (s.paid ? 'Cleared to pay. A comment and the cleared-to-pay label were added to this issue.' : 'Held. The checks still failing are listed under step 4.'),
 };
 
 function Progress({ s }) {
   const steps = [
+    ['Supplier verified', Boolean(s.supplierCheck?.verified)],
     ['Counts agree', s.expected !== null && s.expected !== undefined],
     ['Invoice matches', Boolean(s.invoice && s.expected && s.invoice.amount === s.expected && !s.duplicate?.sameFile)],
     ['Supplier approved', Boolean(s.approval && s.invoice && s.approval.sha256 === s.invoice.sha256)],
-    ['Payout hold passed', Boolean(s.payout && Date.now() >= s.payout.holdEndsAt)],
+    ['Bank details checked', Boolean(s.payout && Date.now() >= s.payout.holdEndsAt && s.payout.callback)],
   ];
   const done = steps.filter(([, ok]) => ok).length;
   return (
@@ -162,7 +185,7 @@ function Progress({ s }) {
           {i < steps.length - 1 ? <Text>›</Text> : null}
         </Inline>
       ))}
-      <Text>{s.paid ? 'Paid' : `${done} of 4`}</Text>
+      <Text>{s.paid ? 'Paid' : `${done} of ${steps.length}`}</Text>
     </Inline>
   );
 }

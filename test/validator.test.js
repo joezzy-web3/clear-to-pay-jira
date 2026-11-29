@@ -1,10 +1,10 @@
 // F1: the Jira workflow validator.
 import { test, mock, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { makeFakes } from './fakes.js';
+import { makeFakes, passSupplierChecks } from './fakes.js';
 
 const f = makeFakes();
-mock.module('@forge/kvs', { namedExports: { kvs: f.kvs } });
+mock.module('@forge/kvs', { namedExports: { kvs: f.kvs, WhereConditions: f.WhereConditions } });
 mock.module('@forge/api', { defaultExport: f.api, namedExports: { route: f.route } });
 class FakeResolver { constructor() { this.d = {}; } define(k, fn) { this.d[k] = fn; } getDefinitions() { return this.d; } }
 mock.module('@forge/resolver', { defaultExport: FakeResolver });
@@ -25,7 +25,7 @@ test('F1: an order that is not cleared cannot move, and Jira is told why', async
   const r = await move(K);
   assert.equal(r.result, false);
   assert.match(r.errorMessage, /PO-1 is not cleared to pay yet/);
-  assert.match(r.errorMessage, /Still needed: gate counts, invoice, supplier approval, payout account\./);
+  assert.match(r.errorMessage, /Still needed: gate counts, invoice, supplier approval, supplier verified by finance, payout account\./);
 });
 
 test('F1: a paid order moves', async () => {
@@ -35,8 +35,7 @@ test('F1: a paid order moves', async () => {
   f.files.set(K, [{ id: '10', filename: 'inv.pdf', bytes: 'invoice' }]);
   await svc.recordInvoice(K, 'B', { attachmentId: '10', amount: '200.00' });
   await svc.approveInvoice(K, 'S');
-  await svc.setPayout(K, 'S', '0123456789');
-  const po = f.store.get(`po:${K}`); po.payout.setAt -= 25 * 3_600_000; f.store.set(`po:${K}`, po);
+  await passSupplierChecks(f, svc, K);
   assert.equal((await svc.requestPayment(K, 'B')).verdict, 'CLEARED');
   assert.deepEqual(await move(K), { result: true });
 });

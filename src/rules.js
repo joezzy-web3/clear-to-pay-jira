@@ -28,6 +28,8 @@ export const REASONS = {
   APPROVAL_FOR_OTHER_INVOICE: 'The supplier approved a different invoice or amount than the one recorded.',
   NO_PAYOUT: 'The supplier has not set a payout account.',
   PAYOUT_IN_HOLD: 'The supplier’s payout account changed recently and is still in its safety hold.',
+  SUPPLIER_NOT_VERIFIED: 'Finance has not verified this supplier yet. A finance approver who is not the buyer, the supplier or its rep must check the supplier once.',
+  CALLBACK_NOT_CONFIRMED: 'The supplier’s bank details are new or changed, and nobody has confirmed them by calling the supplier on a number already on file.',
   DUPLICATE_INVOICE: 'This exact invoice file is already on another order. One invoice can only be paid once.',
   SIMILAR_PAID: 'This supplier was paid the same amount on another order in the last 30 days. The buyer must confirm this is a separate invoice.',
 };
@@ -81,8 +83,14 @@ export function decide(po, now = Date.now()) {
   const dup = po.duplicate;
   if (dup?.sameFile) reasons.push('DUPLICATE_INVOICE');
   if (dup?.similar?.length && !(po.invoice && dup.confirmed?.sha256 === po.invoice.sha256)) reasons.push('SIMILAR_PAID');
+  // The supplier must be verified by finance (someone other than the buyer, the supplier or its rep).
+  // An order checked without supplier information is held: it fails closed.
+  if (!po.supplierCheck?.verified) reasons.push('SUPPLIER_NOT_VERIFIED');
   if (!po.payout) reasons.push('NO_PAYOUT');
-  else if (now < holdEndsAt(po)) reasons.push('PAYOUT_IN_HOLD');
+  else {
+    if (now < holdEndsAt(po)) reasons.push('PAYOUT_IN_HOLD');
+    if (!po.payout.callback) reasons.push('CALLBACK_NOT_CONFIRMED');
+  }
   return { verdict: reasons.length ? 'HELD' : 'CLEARED', reasons, expectedMinor };
 }
 
@@ -149,7 +157,7 @@ export const SHORT = {
   NO_ORDER: 'no order', ALREADY_PAID: 'already paid', COUNTS_MISSING: 'gate counts', COUNTS_DIFFER: 'counts disagree',
   NOTHING_DELIVERED: 'nothing delivered', NO_INVOICE: 'invoice', AMOUNT_MISMATCH: 'invoice amount does not match',
   NO_SUPPLIER_APPROVAL: 'supplier approval', APPROVAL_FOR_OTHER_INVOICE: 'approval is for another invoice',
-  NO_PAYOUT: 'payout account', PAYOUT_IN_HOLD: 'payout account still in its safety hold',
+  NO_PAYOUT: 'payout account', SUPPLIER_NOT_VERIFIED: 'supplier verified by finance', CALLBACK_NOT_CONFIRMED: 'callback on new bank details', PAYOUT_IN_HOLD: 'payout account still in its safety hold',
   DUPLICATE_INVOICE: 'duplicate invoice', SIMILAR_PAID: 'buyer must confirm it is not a repeat payment',
 };
 export const shortReasons = (reasons) => reasons.map((r) => SHORT[r] ?? r.toLowerCase().replace(/_/g, ' ')).join(', ');
