@@ -135,7 +135,11 @@ const DONE = {
   setup: () => 'Order set up. Next: the receiver and the supplier’s rep each count the delivery at the gate.',
   count: () => 'Your count is sealed. The other count stays hidden until both are in.',
   resetCounts: () => 'Counts cleared. Both sides count again.',
-  recordInvoice: (s) => `Invoice recorded and fingerprinted (${s.invoice?.sha256?.slice(0, 12)}…). Next: the supplier approves the invoice and amount.`,
+  recordInvoice: (s) => (s.duplicate?.sameFile
+    ? `Held: this exact invoice is already approved on ${s.duplicate.sameFile}. One invoice can only be paid once. Replace or withdraw it below.`
+    : s.duplicate?.alsoOn?.length
+      ? `Recorded, but careful: this exact file is also recorded on ${s.duplicate.alsoOn.join(', ')}. Only one order can have it approved. If this order is the mistake, withdraw it below.`
+      : `Invoice recorded and fingerprinted (${s.invoice?.sha256?.slice(0, 12)}…). Next: the supplier approves the invoice and amount.`),
   approve: (s) => (s.payout ? 'Invoice approved. Anyone can now ask for payment.' : 'Invoice approved. Next: set the payout account below.'),
   setPayout: (s) => `Payout account saved. Payment can clear after the safety hold ends (${when(s.payout?.holdEndsAt)}).`,
   cancel: () => 'Order cancelled. You can set up a new one.',
@@ -181,7 +185,7 @@ function App() {
   return (
     <Stack space="space.200">
       {err ? <SectionMessage appearance="error"><Text>{err}</Text></SectionMessage> : null}
-      {done ? <SectionMessage appearance={done.startsWith('Held') ? 'warning' : 'success'}><Text>{done}</Text></SectionMessage> : null}
+      {done ? <SectionMessage appearance={/^(Held|Recorded, but)/.test(done) ? 'warning' : 'success'}><Text>{done}</Text></SectionMessage> : null}
       {!s.exists ? <Setup run={run} demoMode={st.settings?.demoMode} /> : (
         <Stack space="space.150">
           <Inline space="space.100" alignBlock="center">
