@@ -152,6 +152,14 @@ function Payout({ s, run }) {
   );
 }
 
+const ACT_OPTIONS = [
+  { label: 'myself', value: 'self' },
+  { label: 'the receiver', value: 'receiver' },
+  { label: 'the supplier’s rep', value: 'rep' },
+  { label: 'the supplier', value: 'supplier' },
+  { label: 'finance (demo approver)', value: 'finance' },
+];
+
 const DONE = {
   withdrawInvoice: () => 'Invoice withdrawn. You can record the right one.',
   releaseClaim: () => 'Released. The other order lost this invoice and its approval, and both orders log it.',
@@ -201,16 +209,19 @@ function App() {
   const [done, setDone] = useState(null);
   const [trail, setTrail] = useState(null);
   const [trailCursor, setTrailCursor] = useState(null);
-  const run = async (name, payload) => {
+  const [actAs, setActAs] = useState('self');
+  const run = async (name, payload, as = actAs) => {
     setBusy(true); setErr(null); setDone(null);
-    let r; try { r = await invoke(name, payload); } catch (e) { r = { ok: false, error: `The app could not be reached: ${e?.message ?? e}` }; }
+    const body = { ...(payload ?? {}), actAs: as };
+    let r; try { r = await invoke(name, body); } catch (e) { r = { ok: false, error: `The app could not be reached: ${e?.message ?? e}` }; }
     if (r.ok) { setSt(r); setDone(DONE[name]?.(r.state) ?? null); } else {
       setErr(r.error);
       // A refused change can still have learned something (a duplicate, say): show the order as it is now.
-      try { const fresh = await invoke('getState'); if (fresh?.ok) setSt(fresh); } catch { /* keep the old view */ }
+      try { const fresh = await invoke('getState', { actAs: as }); if (fresh?.ok) setSt(fresh); } catch { /* keep the old view */ }
     }
     setBusy(false);
   };
+  const switchTo = (as) => { setActAs(as); run('getState', {}, as); };
   useEffect(() => { run('getState'); }, []);
   if (!st) return err ? <SectionMessage appearance="error"><Text>{err}</Text></SectionMessage> : <Spinner />;
   const s = st.state;
@@ -225,7 +236,19 @@ function App() {
             <Text>{String(s.qty)} × {s.item} at {s.unitPrice} {s.currency} · total {s.orderTotal} {s.currency}</Text>
           </Inline>
           {s.holdHours < 24 ? <Lozenge appearance="new">Demo mode</Lozenge> : null}
+          {st.settings?.demoMode && st.isAdmin ? (
+            <Box xcss={xcss({ padding: 'space.100', borderRadius: 'border.radius', backgroundColor: 'color.background.discovery' })}>
+              <Inline space="space.100" alignBlock="center" shouldWrap>
+                <Text><Strong>Demo walk-through:</Strong> act as</Text>
+                <Box xcss={xcss({ minWidth: '220px' })}>
+                  <Select inputId="actas" value={ACT_OPTIONS.find((o) => o.value === actAs)} options={ACT_OPTIONS} onChange={(o) => switchTo(o.value)} />
+                </Box>
+                <Text>Each action is logged as done by an admin acting for that person, and none of it counts once demo mode is off.</Text>
+              </Inline>
+            </Box>
+          ) : null}
           <Progress s={s} />
+          {st.actingAs ? <Lozenge appearance="new">Acting as {ACT_OPTIONS.find((o) => o.value === st.actingAs)?.label}</Lozenge> : null}
           <Text>You are: <Strong>{[...s.roles.map((r) => ({ buyer: 'the buyer', receiver: 'the receiver', rep: 'the supplier’s rep', supplier: 'the supplier' })[r]), ...(s.isApprover ? ['a finance approver'] : [])].join(' and ') || 'viewing only'}</Strong></Text>
           {s.isApprover && !s.supplierCheck?.verified && !['buyer', 'supplier', 'rep'].some((r) => s.roles.includes(r)) ? <SectionMessage appearance="information"><Text>Finance: this supplier is not verified yet. Check it against your vendor file in step 3 below.</Text></SectionMessage> : null}
           <Inline space="space.200"><Text>Supplier</Text><User accountId={s.people.supplier} /><Text>Receiver</Text><User accountId={s.people.receiver} /><Text>Rep</Text><User accountId={s.people.rep} /></Inline>

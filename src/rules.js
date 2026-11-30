@@ -28,6 +28,7 @@ export const REASONS = {
   APPROVAL_FOR_OTHER_INVOICE: 'The supplier approved a different invoice or amount than the one recorded.',
   NO_PAYOUT: 'The supplier has not set a payout account.',
   PAYOUT_IN_HOLD: 'The supplier’s payout account changed recently and is still in its safety hold.',
+  DEMO_ONLY: 'Parts of this were done in demo mode by a Jira admin acting for other people (on this order, or for this supplier’s verification or bank details). That only counts while demo mode is on.',
   SUPPLIER_NOT_VERIFIED: 'Finance has not verified this supplier yet. A finance approver who is not the buyer, the supplier or its rep must check the supplier once.',
   CALLBACK_NOT_CONFIRMED: 'The supplier’s bank details are new or changed, and nobody has confirmed them by calling the supplier on a number already on file.',
   DUPLICATE_INVOICE: 'This invoice (the same file, or the same invoice number from this supplier) is already on another order. One invoice can only be paid once.',
@@ -90,6 +91,8 @@ export function decide(po, now = Date.now()) {
   // The supplier must be verified by finance (someone other than the buyer, the supplier or its rep).
   // An order checked without supplier information is held: it fails closed.
   if (!po.supplierCheck?.verified) reasons.push('SUPPLIER_NOT_VERIFIED');
+  // A demo walk-through (an admin acting for others) can never become a real payment.
+  if (po.demoTaint && !po.demoModeOn) reasons.push('DEMO_ONLY');
   if (!po.payout) reasons.push('NO_PAYOUT');
   else {
     if (now < holdEndsAt(po)) reasons.push('PAYOUT_IN_HOLD');
@@ -161,7 +164,7 @@ export const SHORT = {
   NO_ORDER: 'no order', ALREADY_PAID: 'already paid', COUNTS_MISSING: 'gate counts', COUNTS_DIFFER: 'counts disagree',
   NOTHING_DELIVERED: 'nothing delivered', NO_INVOICE: 'invoice', AMOUNT_MISMATCH: 'invoice amount does not match',
   NO_SUPPLIER_APPROVAL: 'supplier approval', APPROVAL_FOR_OTHER_INVOICE: 'approval is for another invoice',
-  NO_PAYOUT: 'payout account', SUPPLIER_NOT_VERIFIED: 'supplier verified by finance', CALLBACK_NOT_CONFIRMED: 'callback on new bank details', PAYOUT_IN_HOLD: 'payout account still in its safety hold',
+  NO_PAYOUT: 'payout account', DEMO_ONLY: 'done in demo mode', SUPPLIER_NOT_VERIFIED: 'supplier verified by finance', CALLBACK_NOT_CONFIRMED: 'callback on new bank details', PAYOUT_IN_HOLD: 'payout account still in its safety hold',
   DUPLICATE_INVOICE: 'duplicate invoice', INVOICE_FILE_MISSING: 'invoice file deleted', INVOICE_FILE_UNCHECKED: 'invoice file check', SIMILAR_PAID: 'buyer must confirm it is not a repeat payment',
 };
 export const shortReasons = (reasons) => reasons.map((r) => SHORT[r] ?? r.toLowerCase().replace(/_/g, ' ')).join(', ');

@@ -16,26 +16,57 @@ const state = async (key, accountId) => {
   // A missing attachment list must never hide the order or a decision just made.
   const attachments = await svc.attachments(key).catch(() => []);
   const view = await svc.viewOf(key, accountId);
-  // Only asked when it matters: an admin can release an invoice held by another order.
-  const isAdmin = view?.duplicate?.sameFile ? await svc.isJiraAdmin().catch(() => false) : false;
+  // Asked only when it matters: admins can release a held invoice, and act for others in demo mode.
+  const isAdmin = view?.duplicate?.sameFile || settings.demoMode ? await svc.isJiraAdmin().catch(() => false) : false;
   return { state: view, attachments, settings: { demoMode: settings.demoMode }, isAdmin };
 };
 
-resolver.define('getState', wrap(async (req) => state(issueOf(req), req.context.accountId)));
+// ---------- who is acting ----------
+// Normally the signed-in person. Only while demo mode is on, a Jira admin may act for one of the
+// order's people (or as a demo finance approver), so one person can walk through the whole story.
+// The server checks this on every call; the audit trail tags each such action, and anything done
+// this way is held once demo mode is turned off.
+const ROLE_FIELD = { receiver: 'receiver', rep: 'rep', supplier: 'supplier' };
+async function actorOf(req) {
+  const real = req.context.accountId;
+  const as = req.payload?.actAs;
+  if (!as || as === 'self') return { id: real, demo: null };
+  if (!['receiver', 'rep', 'supplier', 'finance'].includes(as)) throw new svc.UserError('Unknown role to act as.');
+  if (!(await svc.getSettings()).demoMode) throw new svc.UserError('Acting for someone else only works while demo mode is on.');
+  if (!(await svc.isJiraAdmin())) throw new svc.UserError('Only a Jira admin can act for someone else, and only in demo mode.');
+  if (as === 'finance') return { id: svc.DEMO_FINANCE, demo: { by: real, as } };
+  const po = await svc.load(issueOf(req));
+  const id = po?.[ROLE_FIELD[as]];
+  if (!id) throw new svc.UserError('Set up the order first, then act for one of its people.');
+  return { id, demo: { by: real, as } };
+}
+/** Runs a panel action as the acting person (see actorOf), then returns the order as that person sees it. */
+const acting = (fn) => wrap(async (req) => {
+  const a = await actorOf(req);
+  const go = async () => { await fn(req, a.id); return state(issueOf(req), a.id); };
+  return { ...(a.demo ? await svc.demoActor.run(a.demo, go) : await go()), actingAs: a.demo?.as ?? null };
+});
+
+resolver.define('getState', acting(async () => {}));
+// Setting up is always done by the signed-in person: they are the buyer.
 resolver.define('setup', wrap(async (req) => { await svc.setup(issueOf(req), req.context.accountId, req.payload); return state(issueOf(req), req.context.accountId); }));
-resolver.define('cancel', wrap(async (req) => { await svc.cancelOrder(issueOf(req), req.context.accountId); return state(issueOf(req), req.context.accountId); }));
-resolver.define('count', wrap(async (req) => { await svc.submitCount(issueOf(req), req.context.accountId, req.payload.qty); return state(issueOf(req), req.context.accountId); }));
-resolver.define('resetCounts', wrap(async (req) => { await svc.resetCounts(issueOf(req), req.context.accountId); return state(issueOf(req), req.context.accountId); }));
-resolver.define('recordInvoice', wrap(async (req) => { await svc.recordInvoice(issueOf(req), req.context.accountId, req.payload); return state(issueOf(req), req.context.accountId); }));
-resolver.define('approve', wrap(async (req) => { await svc.approveInvoice(issueOf(req), req.context.accountId); return state(issueOf(req), req.context.accountId); }));
-resolver.define('verifySupplier', wrap(async (req) => { await svc.verifySupplier(issueOf(req), req.context.accountId, req.payload?.name); return state(issueOf(req), req.context.accountId); }));
-resolver.define('confirmCallback', wrap(async (req) => { await svc.confirmCallback(issueOf(req), req.context.accountId); return state(issueOf(req), req.context.accountId); }));
+resolver.define('cancel', acting((req, id) => svc.cancelOrder(issueOf(req), id)));
+resolver.define('count', acting((req, id) => svc.submitCount(issueOf(req), id, req.payload.qty)));
+resolver.define('resetCounts', acting((req, id) => svc.resetCounts(issueOf(req), id)));
+resolver.define('recordInvoice', acting((req, id) => svc.recordInvoice(issueOf(req), id, req.payload)));
+resolver.define('approve', acting((req, id) => svc.approveInvoice(issueOf(req), id)));
+resolver.define('verifySupplier', acting((req, id) => svc.verifySupplier(issueOf(req), id, req.payload?.name)));
+resolver.define('confirmCallback', acting((req, id) => svc.confirmCallback(issueOf(req), id)));
 resolver.define('getLog', wrap(async (req) => { await svc.assertCanSee(issueOf(req)); return svc.fullLog(issueOf(req), req.payload?.cursor); }));
-resolver.define('withdrawInvoice', wrap(async (req) => { await svc.withdrawInvoice(issueOf(req), req.context.accountId); return state(issueOf(req), req.context.accountId); }));
+resolver.define('withdrawInvoice', acting((req, id) => svc.withdrawInvoice(issueOf(req), id)));
 resolver.define('releaseClaim', wrap(async (req) => { await svc.releaseClaim(issueOf(req), req.context.accountId); return state(issueOf(req), req.context.accountId); }));
-resolver.define('confirmSeparate', wrap(async (req) => { await svc.confirmSeparate(issueOf(req), req.context.accountId); return state(issueOf(req), req.context.accountId); }));
-resolver.define('setPayout', wrap(async (req) => { await svc.setPayout(issueOf(req), req.context.accountId, req.payload.account); return state(issueOf(req), req.context.accountId); }));
-resolver.define('requestPayment', wrap(async (req) => { const d = await svc.requestPayment(issueOf(req), req.context.accountId, req.payload?.note); return { decision: d, ...(await state(issueOf(req), req.context.accountId)) }; }));
+resolver.define('confirmSeparate', acting((req, id) => svc.confirmSeparate(issueOf(req), id)));
+resolver.define('setPayout', acting((req, id) => svc.setPayout(issueOf(req), id, req.payload.account)));
+resolver.define('requestPayment', wrap(async (req) => {
+  const a = await actorOf(req);
+  const go = async () => ({ decision: await svc.requestPayment(issueOf(req), a.id, req.payload?.note), ...(await state(issueOf(req), a.id)) });
+  return { ...(a.demo ? await svc.demoActor.run(a.demo, go) : await go()), actingAs: a.demo?.as ?? null };
+}));
 
 export const handler = resolver.getDefinitions();
 

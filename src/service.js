@@ -6,6 +6,15 @@ const { route } = forgeApi;
 const api = forgeApi.default?.asUser ? forgeApi.default : forgeApi.default?.default ?? forgeApi;
 import { kvs, WhereConditions } from '@forge/kvs';
 import { createHash, randomUUID } from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
+
+// ---------- demo mode: a Jira admin acting for others ----------
+// Set by the resolver around one action. Every audit entry written during it is tagged, and the
+// order or supplier record it touched is marked, so demo work never counts once demo mode is off.
+export const demoActor = new AsyncLocalStorage();
+export const DEMO_FINANCE = 'demo-finance-approver';
+const ACTING_AS = { receiver: 'the receiver', rep: 'the supplier’s rep', supplier: 'the supplier', finance: 'finance', buyer: 'the buyer' };
+const inDemo = () => Boolean(demoActor.getStore());
 import { decide, checkSetup, checkBuyer, visibleCounts, roleOf, explain, toMinor, fromMinor, expectedAmount, holdEndsAt, countedQty, holdText, overDelivered, quoteData, MIN_HOLD_HOURS, shortReasons } from './rules.js';
 
 const KEY = (issueKey) => `po:${issueKey}`;
@@ -82,25 +91,30 @@ export const getSupplier = async (id) => (id ? (await kvs.get(SUPPLIER(id))) ?? 
 const saveSupplier = (id, rec) => kvs.set(SUPPLIER(id), rec);
 
 /** The order as the rules see it: its supplier's verification and payout come from the register. */
-export function compose(po, rec) {
+export function compose(po, rec, settings) {
   if (!po) return po;
-  const verified = Boolean(rec?.verifiedAt && ![po.buyer, po.supplier, po.rep].includes(rec.verifiedBy));
+  const demoOn = Boolean(settings?.demoMode);
+  const demoVerify = Boolean(rec?.verifiedDemo || rec?.verifiedBy === DEMO_FINANCE);
+  const verified = Boolean(rec?.verifiedAt && ![po.buyer, po.supplier, po.rep].includes(rec.verifiedBy) && (!demoVerify || demoOn));
   return {
     ...po,
     payout: rec?.payout ?? po.payout ?? null,
-    supplierCheck: { verified, name: rec?.name ?? null, by: rec?.verifiedBy ?? null, at: rec?.verifiedAt ?? null },
+    supplierCheck: { verified, name: rec?.name ?? null, by: rec?.verifiedBy ?? null, at: rec?.verifiedAt ?? null, demo: demoVerify },
+    demoTaint: Boolean(po.demoActs || demoVerify || rec?.payout?.demo || rec?.payout?.callback?.demo),
+    demoModeOn: demoOn,
   };
 }
 /** Everything the rules need for one order: register, demo-mode setting, then the order itself. */
 export async function evaluated(po, settings) {
   if (!po) return po;
-  return effective(compose(po, await getSupplier(po.supplier)), settings ?? (await getSettings()));
+  const s = settings ?? (await getSettings());
+  return effective(compose(po, await getSupplier(po.supplier), s), s);
 }
 
 // ---------- site settings ----------
 const SETTINGS = 'settings';
 export const getSettings = async () => ({ demoMode: false, approvers: [], ...((await kvs.get(SETTINGS)) ?? {}) });
-const isApprover = (settings, accountId) => Boolean(accountId && settings.approvers?.includes(accountId));
+const isApprover = (settings, accountId) => Boolean(accountId && (settings.approvers?.includes(accountId) || (settings.demoMode && accountId === DEMO_FINANCE)));
 
 /** Finance approvers verify suppliers and confirm bank-detail callbacks. Jira admins choose them. */
 export async function setApprovers(accountId, list) {
@@ -182,6 +196,8 @@ async function findDuplicates(issueKey, po, now = Date.now()) {
 
 function log(po, entry) {
   const e = { at: Date.now(), ...entry };
+  const d = demoActor.getStore();
+  if (d) { e.demo = { by: d.by, as: d.as }; e.what = `${e.what} (demo: a Jira admin acting as ${ACTING_AS[d.as] ?? d.as})`; po.demoActs = true; }
   po.log = [e, ...(po.log ?? [])].slice(0, RECENT_LOG);
   pendingLogs.set(po, [...(pendingLogs.get(po) ?? []), e]);
 }
@@ -456,7 +472,7 @@ async function setPayoutNow(issueKey, accountId, account) {
     const rec = (await getSupplier(po.supplier)) ?? { orders: [issueKey] };
     if (rec.payout?.digest === digest) fail('That is already this supplier’s payout account. Nothing changed, and the hold was not restarted.');
     const had = Boolean(rec.payout || po.payout);
-    rec.payout = { account: masked, digest, setAt: Date.now(), callback: null };
+    rec.payout = { account: masked, digest, setAt: Date.now(), callback: null, demo: inDemo() };
     await saveSupplier(po.supplier, rec);
     return { changed: had, others: (rec.orders ?? []).filter((k) => k !== issueKey) };
   });
@@ -484,7 +500,7 @@ async function verifySupplierNow(issueKey, accountId, name) {
   if (clean.length < 2) fail('Enter the supplier’s legal name as it is on your vendor file.');
   await withLock(`sup:${po.supplier}`, async () => {
     const rec = (await getSupplier(po.supplier)) ?? { orders: [issueKey] };
-    rec.name = clean; rec.verifiedBy = accountId; rec.verifiedAt = Date.now();
+    rec.name = clean; rec.verifiedBy = accountId; rec.verifiedAt = Date.now(); rec.verifiedDemo = inDemo();
     await saveSupplier(po.supplier, rec);
   });
   log(po, { by: accountId, what: `Finance verified the supplier as ${quoteData(clean)}.` });
@@ -502,7 +518,7 @@ async function confirmCallbackNow(issueKey, accountId) {
     const rec = await getSupplier(po.supplier);
     if (!rec?.payout) fail('The supplier has not set a payout account yet.');
     if (rec.payout.callback) fail('The callback for this account is already confirmed.');
-    rec.payout.callback = { by: accountId, at: Date.now() };
+    rec.payout.callback = { by: accountId, at: Date.now(), demo: inDemo() };
     await saveSupplier(po.supplier, rec);
     return rec.payout.account;
   });
@@ -669,12 +685,12 @@ export const confirmCallback = (issueKey, ...rest) => synced(issueKey, withLock(
 export async function viewOf(issueKey, accountId) {
   const settings = await getSettings();
   const po = await load(issueKey);
-  return view(po ? compose(po, await getSupplier(po.supplier)) : po, accountId, Date.now(), settings);
+  return view(po ? compose(po, await getSupplier(po.supplier), settings) : po, accountId, Date.now(), settings);
 }
 export async function summaryOf(issueKey) {
   const settings = await getSettings();
   const po = await load(issueKey);
-  return summary(issueKey, po ? compose(po, await getSupplier(po.supplier)) : po, Date.now(), settings);
+  return summary(issueKey, po ? compose(po, await getSupplier(po.supplier), settings) : po, Date.now(), settings);
 }
 export const withdrawInvoice = (issueKey, ...rest) => synced(issueKey, withLock(issueKey, () => withdrawInvoiceNow(issueKey, ...rest)));
 /** Admin only. Releases the claim held by another order, then refreshes this order's duplicate check. */
