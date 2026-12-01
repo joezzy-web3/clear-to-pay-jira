@@ -127,7 +127,12 @@ function Payout({ s, run }) {
         <Heading as="h4">3. Supplier and payout account</Heading>
         {sc.verified
           ? <Text>✅ Finance verified this supplier as <Strong>{sc.name}</Strong>{sc.at ? ` on ${when(sc.at)}` : ''}.</Text>
-          : <Text>Finance has not verified this supplier yet. A finance approver who is not the buyer, the supplier or its rep checks it once, and that covers all its orders.</Text>}
+          : (
+            <Stack space="space.050">
+              <Inline space="space.100" alignBlock="center"><Text>Supplier to verify:</Text><User accountId={s.people?.supplier} /></Inline>
+              <Text>Finance has not verified this supplier yet. A finance approver who is not the buyer, the supplier or its rep checks it once against the vendor file, and that covers all its orders.</Text>
+            </Stack>
+          )}
         {!sc.verified && canVerify && !s.paid ? (
           <Inline space="space.100" alignBlock="end">
             <Box xcss={{ minWidth: '240px' }}><Label labelFor="vname">Supplier’s legal name, as on your vendor file</Label><Textfield id="vname" onChange={(e) => setName(e.target.value)} /></Box>
