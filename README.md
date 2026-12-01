@@ -54,6 +54,16 @@ The checks need five different people, and a judge usually has one account. So a
 | Search | `jira:entityProperty` | `ctpVerdict`, `ctpAmount`, `ctpCurrency`, `ctpHoldEnds` in JQL |
 | Settings | `jira:adminPage` | Finance approvers, supplier register, demo mode |
 
+## Plug it into your payment run
+
+**Clear to Pay decides; your payment system pays.** The app never holds bank credentials or moves money, so a compromised Jira account cannot send a payment, and the app runs entirely on Atlassian. When an order clears, the verdict is saved on the issue: the `cleared-to-pay` label, a comment, and the `ctpVerdict` property. Whatever you already pay with (your bank, ERP or accounts payable tool) can act on that through Jira Automation, with no extra code:
+
+- **Send it to your payment tool:** When **Labels** change to include `cleared-to-pay` → **Send web request** to your accounts payable system with the issue key and amount.
+- **Tell finance:** the same trigger → **Send email** or a Slack message to the finance team.
+- **Batch it:** a scheduled rule with the JQL `ctpVerdict = PAID` (cleared orders) → a daily list of orders ready for the payment run.
+
+Held orders never get the label, so nothing downstream fires until the checks pass.
+
 ## Built to be hard to fool
 
 - **The rules decide, in one place.** `src/rules.js` is pure functions. The agent, the panel, the validator and the dashboard all ask it; none can override it.
